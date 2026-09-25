@@ -132,7 +132,7 @@ def weather_store(tmp_path: Path):
 
 def read_weather(root: zarr.Group, **kwargs):
     return get_weather_data(
-        root=root,
+        store=root.store,
         latitude=50.8,
         longitude=4.3,
         altitude=100,

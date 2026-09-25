@@ -242,12 +242,11 @@ Read prepared ERA5-Land data and calculate daily reference evapotranspiration:
 ```python
 from datetime import date
 
-import zarr
-
+from weatheasy.storage import get_store
 from weatheasy.aquacrop_adapter import get_weather_data
 
 weather = get_weather_data(
-    root=zarr.open_group("./data", mode="r"),
+    store=get_store("./data"),
     latitude=55.75,
     longitude=37.62,
     altitude=156,  # metres above sea level
@@ -334,7 +333,7 @@ from weatheasy.agro_clim import AgroClimateCalculator, format_results
 
 variables = ['LHTFL', 'PEVPR', 'SOILW_0-0.1m', 'TMP', 'RH', 'PRATE']
 values = get_era5_data(
-    root=root,
+    store=store,
     begin=begin,
     end=end,
     coords=Coords(55.0, 37.0),

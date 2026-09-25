@@ -14,8 +14,8 @@ from weatheasy import Coords, get_era5_data
 
 
 if TYPE_CHECKING:
-    import zarr
     from numpy.typing import ArrayLike, NDArray
+    from zarr.abc.store import Store
 
 
 WeatherRecord = np.dtype(
@@ -115,7 +115,7 @@ def et0_fao56(
 
 def get_weather_data(
     *,
-    root: zarr.Group,
+    store: Store,
     latitude: float,
     longitude: float,
     altitude: float,
@@ -129,7 +129,7 @@ def get_weather_data(
     below 1 mm is set to zero and nonpositive ET0 is returned as NaN.
     """
     raw = get_era5_data(
-        root=root,
+        store=store,
         begin=start,
         end=end,
         coords=Coords(latitude, longitude),
