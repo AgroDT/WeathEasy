@@ -9,12 +9,12 @@ from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
 import numpy as np
-import zarr
 
 from weatheasy import Coords, get_era5_data
 
 
 if TYPE_CHECKING:
+    import zarr
     from numpy.typing import ArrayLike, NDArray
 
 
