@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from weatheasy import Coords, get_era5_data
+from weatheasy.query import Coords, get_era5_data
 
 
 if TYPE_CHECKING:

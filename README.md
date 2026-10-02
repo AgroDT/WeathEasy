@@ -39,17 +39,26 @@ python3 -m weatheasy -v
 
 ## Extras
 
-By default WeathEasy is only available from command line interface with local
-storage. The following extras are available to extend its functionality:
+The base package supports local queries of prepared weather data and CMIP6
+preparation. Install extras for the workflows you use:
 
-- `s3` - enables support for S3-compatible storage for WeathEasy data
-- `web` - enables web API endpoint
+| Extra        | Enables                                                                      |
+| ------------ | ---------------------------------------------------------------------------- |
+| `s3`         | S3 access for weather data and results |
+| `web`        | The API launched with `uvicorn weatheasy.web:app`           |
+| `prepare`    | CFS2 GRIB decoding and ERA5 downloads through CDS                            |
 
-To install WeathEasy with extras run
+For example, querying S3 through the web API needs `s3,web`, while downloading
+CFS2 or ERA5 into S3 needs `s3,prepare`:
 
 ```sh
-python3 -m pip install weatheasy[s3,web]
+python3 -m pip install 'weatheasy[s3,web]'
+python3 -m pip install 'weatheasy[s3,prepare]'
 ```
+
+Reading prepared CFS2 and ERA5 data does not require `prepare`. Add `s3`
+to any workflow that reads or writes an S3 URI. Command help and `--version`
+are available with the base package.
 
 ## Configuration
 
@@ -77,12 +86,20 @@ forecast if necessary. See [below](#download-cli) for details.
 several weeks, depending on network bandwidth, the state of the source data
 servers, and (possibly) star positions.
 
+| Command | Required extra for local data |
+| --- | --- |
+| `query`, `list-vars`, `download cmip6` | Base package |
+| `download cfs2`, `download era5` | `prepare` |
+
+All CLI commands can be invoked as `weatheasy ...` or `python -m weatheasy ...`.
+The web application is launched separately with `uvicorn weatheasy.web:app`.
+
 ### Download CLI
 
 To download weather and climate data run:
 
 ```sh
-python3 -m weatheasy.download -d STORE {cfs2,cmip6}
+weatheasy download {cfs2,cmip6,era5} --store STORE
 ```
 
 Where `STORE` can be a local path or an S3 link in format
@@ -99,13 +116,13 @@ original downloaded files (GRIB2 for CFSv2 and NetCDF for CMIP6).
 A full example for CFSv2:
 
 ```sh
-python3 -m weatheasy.download -d s3://weatheasy/zarr --download-dir ./downloads cfs2
+weatheasy download cfs2 --store s3://weatheasy/zarr --download-dir ./downloads
 ```
 
 To display the full help message, run:
 
 ```sh
-python3 -m weatheasy.download -h
+weatheasy download -h
 ```
 
 ### Query CLI
@@ -113,7 +130,7 @@ python3 -m weatheasy.download -h
 To query downloaded data run:
 
 ```sh
-python3 -m weatheasy -d STORE -o PATH {cfs2,cmip6} begin end latitude longitude var [var ...]
+weatheasy query {cfs2,cmip6,era5} --store STORE -o PATH begin end latitude longitude var [var ...]
 ```
 
 Where:
@@ -135,7 +152,7 @@ python3 -m weatheasy list-vars
 A full example for CFSv2, Moscow:
 
 ```sh
-python3 -m weatheasy -d s3://weatheasy/zarr cfs2 \
+weatheasy query cfs2 --store s3://weatheasy/zarr \
     2024-01-01 2024-01-31 \
     55.75222 37.61556 \
     TMIN TMAX TMP
@@ -145,8 +162,8 @@ To display the full help message, run:
 
 ```sh
 python3 -m weatheasy -h
-python3 -m weatheasy cfs2 -h
-python3 -m weatheasy cmip6 -h
+weatheasy query cfs2 -h
+weatheasy query cmip6 -h
 ```
 
 ### Web API
@@ -183,11 +200,10 @@ example, to download CFSv2 data with docker run:
 
 ```sh
 docker run --rm -it \
-    --entrypoint python \
+    --entrypoint weatheasy \
     ghcr.io/agrodt/weatheasy \
-    -m weatheasy.download \
-    -d s3://weatheasy/zarr \
-    cfs2
+    download cfs2 \
+    --store s3://weatheasy/zarr
 ```
 
 Find an example for Docker Compose at [examples/docker-compose](examples/docker-compose).
@@ -212,6 +228,7 @@ S3 prefix such as `s3://weatheasy/zarr`. For example, direct xarray consumers ca
 open the FLX grid with:
 
 ```python
+import rioxarray  # Registers the .rio accessor.
 import xarray as xr
 
 forecast = xr.open_zarr(
@@ -328,7 +345,7 @@ temperature (°C) and humidity (%), total and maximum daily rainfall (mm), and t
 longest confirmed dry spell (days, daily precipitation below 1 mm).
 
 ```python
-from weatheasy import Coords, get_era5_data
+from weatheasy.query import Coords, get_era5_data
 from weatheasy.agro_clim import AgroClimateCalculator, format_results
 
 variables = ['LHTFL', 'PEVPR', 'SOILW_0-0.1m', 'TMP', 'RH', 'PRATE']

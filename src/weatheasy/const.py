@@ -253,7 +253,7 @@ class Era5Var(NamedTuple):
     cds_name: str  # CDS API variable name
     nc_name: str  # NetCDF short name in downloaded file
     accumulated: bool  # True: daily value = 00:00 UTC of the following day × scale
-    daily_stat: FunctionType | None  # for instantaneous: np.mean / np.max / np.min
+    daily_stat: FunctionType | None  # Instantaneous variables require a daily reducer.
     scale: float  # unit conversion multiplier
     offset: float  # unit conversion offset (applied after scale)
     info: VarInfo
