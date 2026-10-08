@@ -103,6 +103,10 @@ known-local-folder = ["weatheasy"]
 [tool.ruff.lint.flake8-quotes]
 multiline-quotes = "double"
 
+[tool.ty.environment]
+extra-paths = ["scripts"]
+
 [tool.pytest.ini_options]
+pythonpath = ["scripts"]
 testpaths = ["tests"]
 addopts = ["-ra"]

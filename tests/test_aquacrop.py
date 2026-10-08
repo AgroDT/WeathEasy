@@ -126,7 +126,7 @@ def weather_store(tmp_path: Path):
             crs='EPSG:4326',
         )
 
-    write_batch(root.store, 'era5/daily', dataset(values))
+    write_batch(root.store, 'daily', dataset(values))
     return root
 
 

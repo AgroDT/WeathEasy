@@ -48,7 +48,7 @@ def get_cfs2_data(
     """Read prepared daily fields; PRATE is returned in mm/day."""
     _check_date_range(begin, end)
     try:
-        updated = group_attrs(store, const.CFS2_DIR)[const.CFS2_KEY_UPDATED]
+        updated = group_attrs(store, '')[const.CFS2_KEY_UPDATED]
     except KeyError as err:
         raise CFS2Error from err
     boundary = date.fromisoformat(str(updated)) - const.CFS2_REANALYSIS_LAST_DATE_OFFSET
@@ -63,7 +63,7 @@ def get_cfs2_data(
             selected = [var for var in variables if var in bands]
             if not selected:
                 continue
-            path = f'cfs2/{kind}/{grid}'
+            path = f'{kind}/{grid}'
             # The loader creates empty groups before trying source files.
             # Only pristine groups mean no data; incomplete/corrupt stores
             # must still fail validation in open_dataset.
@@ -92,10 +92,7 @@ def get_cmip6_data(
         if not first <= value <= last:
             raise CMIP6DateRangeError(value, first, last)
     result = np.stack(
-        [
-            _read_point(store, f'cmip6/{variable}', begin, end, coords, [variable])[0]
-            for variable in variables
-        ]
+        [_read_point(store, variable, begin, end, coords, [variable])[0] for variable in variables]
     )
     return _daily_precipitation(result, variables, 'pr', 86400)
 
@@ -117,7 +114,7 @@ def get_era5_data(
     for value in (begin, end):
         if not first <= value <= last:
             raise ERA5DateRangeError(value, first, last)
-    result = _read_point(store, 'era5/daily', begin, end, coords, variables)
+    result = _read_point(store, 'daily', begin, end, coords, variables)
     return _daily_precipitation(result, variables, 'PRATE', 86400)
 
 
