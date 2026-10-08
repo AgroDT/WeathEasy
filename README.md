@@ -155,13 +155,16 @@ any not-AWS S3 storages you also need to export `AWS_ENDPOINT_URL_S3`. See the
 [Boto3 docs](https://boto3.amazonaws.com/v1/documentation/api/latest/guide/configuration.html#using-environment-variables)
 for details.
 
-Optionally you can provide a local path to `--download-dir` to preserve
-original downloaded files (GRIB2 for CFSv2 and NetCDF for CMIP6).
+Optionally you can provide a local path or `s3://<bucket>/<prefix>` to
+`--download-cache` to preserve original downloaded files (GRIB2 for CFSv2 and
+NetCDF for CMIP6 and ERA5). Local directories are used directly. With S3,
+new files are downloaded and processed locally before uploading; cached files
+are fetched only when needed.
 
 A full example for CFSv2:
 
 ```sh
-weatheasy download cfs2 --store s3://weatheasy/cfs2.zarr --download-dir ./downloads
+weatheasy download cfs2 --store s3://weatheasy/cfs2.zarr --download-cache s3://weatheasy/downloads
 ```
 
 To display the full help message, run:

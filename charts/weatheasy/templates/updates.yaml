@@ -10,8 +10,8 @@
     - {{ .source | quote }}
     - --store
     - {{ required (printf "sources.%s.store is required" .source) (index $root.Values.sources .source).store | quote }}
-    - --download-dir
-    - /var/lib/weatheasy/downloads
+    - --download-cache
+    - {{ $root.Values.downloadCache | quote }}
     {{- if and (eq .source "era5") $job.area }}
     - --area
     {{- range $job.area }}
