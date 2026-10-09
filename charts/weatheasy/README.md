@@ -241,7 +241,7 @@ remain extensible and are validated by Kubernetes.
 | `sources.era5.update.resources` | object | `{}` | Download container resource requests and limits. |
 | `sources.era5.update.envFrom` | array | `[]` | Source-specific Secret/ConfigMap references, appended to global entries. |
 | `sources.era5.update.extraEnv` | array | `[]` | Source-specific EnvVar entries, appended to global entries. |
-| `sources.era5.update.area` | array | `[]` | Optional ERA5 bounding box [north, west, south, east]. |
+| `sources.era5.update.bbox` | array | `[]` | Optional ERA5 bounding box [north, west, south, east]. |
 | `sources.cmip6.store` | string | `""` | Independent CMIP6 Zarr store URI; empty disables this source. |
 | `ingress.enabled` | boolean | `false` | Create an Ingress; requires API. |
 | `ingress.className` | string | `""` | Ingress controller class. |
