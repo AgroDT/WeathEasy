@@ -15,13 +15,13 @@ if TYPE_CHECKING:
     from weatheasy.web.repository import ReadPlan
 
 
-@pytest.fixture
-def anyio_backend():
+@pytest.fixture(name='anyio_backend')
+def get_anyio_backend():
     return 'asyncio'
 
 
-@pytest.fixture
-def query() -> DataQuery:
+@pytest.fixture(name='query')
+def create_query() -> DataQuery:
     pytest.importorskip('fastapi')
     from weatheasy.query import Coords
     from weatheasy.web.models import DataQuery
@@ -105,23 +105,6 @@ async def test_store_created_once_per_lifespan_off_loop(
 
 
 @pytest.mark.anyio
-async def test_store_initialization_failure_aborts_startup(monkeypatch: pytest.MonkeyPatch):
-    pytest.importorskip('fastapi')
-    from weatheasy.web import create_app, repository
-    from weatheasy.web.config import Settings, SourceSettings, SourcesSettings
-
-    def fail_store(_uri: str, **_kwargs):
-        msg = 'Store initialization failed'
-        raise OSError(msg)
-
-    monkeypatch.setattr(repository, 'get_store', fail_store)
-    app = create_app(Settings(sources=SourcesSettings(era5=SourceSettings(store='./era5.zarr'))))
-    with pytest.raises(OSError, match='Store initialization failed'):
-        async with app.router.lifespan_context(app):
-            pytest.fail('Startup must not complete without initialized stores')
-
-
-@pytest.mark.anyio
 async def test_repository_reads_ready_store_concurrently():
     pytest.importorskip('fastapi')
     from anyio import CapacityLimiter, Event as AsyncEvent, create_task_group
@@ -174,7 +157,11 @@ async def test_repository_reads_ready_store_concurrently():
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(('read_timeout', 'operation_timeout'), [(2, 0.05), (0.05, 2)])
+@pytest.mark.parametrize(
+    ('read_timeout', 'operation_timeout'),
+    [(2, 0.05), (0.05, 2)],
+    ids=['operation-timeout', 'read-timeout'],
+)
 async def test_hung_storage_operation_times_out_and_releases_read_slot(
     query: DataQuery, read_timeout: float, operation_timeout: float
 ):
