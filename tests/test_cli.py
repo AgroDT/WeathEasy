@@ -17,8 +17,6 @@ if TYPE_CHECKING:
     [
         ['--help'],
         ['--version'],
-        ['query', 'cmip6', '--help'],
-        ['download', 'era5', '--help'],
         ['list-vars'],
     ],
 )

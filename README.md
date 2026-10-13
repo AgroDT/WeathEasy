@@ -238,11 +238,13 @@ Where:
   - `STORE` is the same as for downloading
   - `PATH` is a path to write results to (by default, results are output to
     console)
-  - `begin`, `end` are the date range boundaries in ISO format (yyyy-mm-dd)
+  - `begin`, `end` are inclusive date range boundaries in ISO format (yyyy-mm-dd)
   - `latitude`, `longitude` are target coordinates in EPSG:4326 coordinate
     reference system (decimal degrees WGS84)
 
-The command line must ends with a space separated list of target variables to
+Use `--precision` to choose the number of decimal places in CSV values.
+
+The command line must end with a space separated list of target variables to
 query. To print a full list of available variables run:
 
 ```sh

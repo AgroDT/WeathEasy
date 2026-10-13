@@ -24,17 +24,25 @@ def _store(parser: ArgumentParser, *, source: str = '', required: bool = False) 
         '--data',
         required=required,
         default=None if required else str(Path.cwd() / 'weatheasy' / f'{source}.zarr'),
-        help='prepared source-specific Zarr path or s3:// URI',
+        help='weather Zarr store, local path or s3:// URI',
     )
 
 
 def _build_parser() -> ArgumentParser:
-    parser = ArgumentParser('weatheasy', formatter_class=ArgumentDefaultsHelpFormatter)
-    parser.add_argument('-v', '--version', action='version', version=version)
-    groups = parser.add_subparsers(required=True)
-    groups.add_parser('list-vars', help='list available variables').set_defaults(
-        handler='list_vars'
+    parser = ArgumentParser(
+        'weatheasy',
+        description='Prepare and query weather data.',
+        formatter_class=ArgumentDefaultsHelpFormatter,
     )
+    parser.add_argument(
+        '-v', '--version', action='version', version=version, help='show version and exit'
+    )
+    groups = parser.add_subparsers(required=True)
+    groups.add_parser(
+        'list-vars',
+        help='list available weather variables',
+        description='List weather variable names and descriptions for each source.',
+    ).set_defaults(handler='list_vars')
     _add_query(groups)
     _add_download(groups)
     return parser
@@ -51,36 +59,80 @@ def main(argv: list[str] | None = None, *, configure_logging: bool = True) -> No
 
 
 def _add_query(groups: _SubParsersAction[ArgumentParser]) -> None:
-    query = groups.add_parser('query', help='query prepared weather data')
+    query = groups.add_parser(
+        'query',
+        help='query prepared weather data',
+        description=(
+            'Export daily weather variables for a point and an inclusive date range to CSV.'
+        ),
+    )
     sources = query.add_subparsers(dest='source', required=True)
     for source, variables in (
         ('cfs2', const.CFS2_BANDS),
         ('cmip6', const.CMIP6_VARS),
         ('era5', const.ERA5_ALL_VARS),
     ):
-        sub = sources.add_parser(source, formatter_class=ArgumentDefaultsHelpFormatter)
+        sub = sources.add_parser(
+            source,
+            help=f'query prepared {source.upper()} weather data',
+            description=f'Export daily {source.upper()} weather variables for a point to CSV.',
+            formatter_class=ArgumentDefaultsHelpFormatter,
+        )
         sub.set_defaults(handler='query')
         _store(sub, source=source)
-        sub.add_argument('begin', type=date.fromisoformat, help='first date yyyy-mm-dd')
-        sub.add_argument('end', type=date.fromisoformat, help='last date yyyy-mm-dd')
-        sub.add_argument('latitude', type=float, help='decimal degrees EPSG:4326')
-        sub.add_argument('longitude', type=float, help='decimal degrees EPSG:4326')
-        sub.add_argument('variables', choices=variables, nargs='+', metavar='var')
+        sub.add_argument(
+            'begin', type=date.fromisoformat, help='first date, inclusive (YYYY-MM-DD)'
+        )
+        sub.add_argument('end', type=date.fromisoformat, help='last date, inclusive (YYYY-MM-DD)')
+        sub.add_argument(
+            'latitude', type=float, help='latitude in decimal degrees WGS84 (EPSG:4326)'
+        )
+        sub.add_argument(
+            'longitude', type=float, help='longitude in decimal degrees WGS84 (EPSG:4326)'
+        )
+        sub.add_argument(
+            'variables',
+            choices=variables,
+            nargs='+',
+            metavar='var',
+            help='weather variable names; use list-vars to see available variables',
+        )
         sub.add_argument(
             '-o', '--output', default='stdout', help='CSV output path, s3:// URI or stdout'
         )
-        sub.add_argument('-p', '--precision', type=int, choices=range(1, 7), default=6)
+        sub.add_argument(
+            '-p',
+            '--precision',
+            type=int,
+            choices=range(1, 7),
+            default=6,
+            help='number of decimal places in CSV values',
+        )
 
 
 def _add_download(groups: _SubParsersAction[ArgumentParser]) -> None:
-    download = groups.add_parser('download', help='download and prepare weather data')
+    download = groups.add_parser(
+        'download',
+        help='download and prepare weather data',
+        description=(
+            'Download source weather files and write prepared data to a source-specific Zarr store.'
+        ),
+    )
     sources = download.add_subparsers(dest='source', required=True)
     for source in ('cfs2', 'cmip6', 'era5'):
-        sub = sources.add_parser(source, formatter_class=ArgumentDefaultsHelpFormatter)
+        sub = sources.add_parser(
+            source,
+            help=f'download and prepare {source.upper()} weather data',
+            description=(
+                f'Download {source.upper()} weather data and update its prepared Zarr store.'
+            ),
+            formatter_class=ArgumentDefaultsHelpFormatter,
+        )
         sub.set_defaults(handler=f'download_{source}')
         _store(sub, source=source)
         sub.add_argument(
-            '--download-cache', help='cache for downloaded files, local path or s3:// URI'
+            '--download-cache',
+            help='persistent raw-file cache, local path or s3:// URI; omitted uses temporary files',
         )
         sub.add_argument(
             '--work-dir',
@@ -98,12 +150,15 @@ def _add_download(groups: _SubParsersAction[ArgumentParser]) -> None:
                 '--max-pending-requests',
                 type=int,
                 default=3,
-                help='maximum outstanding CDS requests (default: 3)',
+                help='maximum outstanding CDS requests',
             )
             sub.add_argument(
                 '--bbox',
                 type=float,
                 nargs=4,
                 metavar=('NORTH', 'WEST', 'SOUTH', 'EAST'),
-                help='bounding box in decimal degrees EPSG:4326, without antimeridian crossing',
+                help=(
+                    'bounding box in decimal degrees WGS84, without antimeridian '
+                    'crossing; omitted covers the globe'
+                ),
             )
