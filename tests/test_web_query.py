@@ -35,8 +35,10 @@ def get_anyio_backend():
 
 @pytest.fixture(name='prepared_source', params=['era5', 'cfs2', 'cmip6'])
 def create_prepared_source(request: pytest.FixtureRequest):
-    source = request.param
+    return prepared_store(request.param)
 
+
+def prepared_store(source: str) -> tuple[str, RecordingStore, list[str]]:
     store = RecordingStore()
     # Missing Feb 29; distinguish each time, latitude and longitude.
     values = (
