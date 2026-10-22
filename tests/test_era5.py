@@ -46,10 +46,15 @@ def create_cds_client(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(era5, 'read_grib', read_response)
     client = FakeCDSClient()
+
+    def create_client(**kwargs):
+        client.session = kwargs['session']
+        return SimpleNamespace(client=client)
+
     monkeypatch.setitem(
         sys.modules,
         'cdsapi',
-        SimpleNamespace(Client=lambda **_kwargs: SimpleNamespace(client=client)),
+        SimpleNamespace(Client=create_client),
     )
     return client
 
@@ -196,12 +201,13 @@ def source(month: date, *, boundary: bool = False):
 
 
 class FakeCDSClient:
-    __slots__ = ('calls', 'jobs', 'resumed', 'transform')
+    __slots__ = ('calls', 'jobs', 'resumed', 'session', 'transform')
 
     def __init__(self) -> None:
         self.calls = []
         self.jobs = {}
         self.resumed = []
+        self.session = None
         self.transform: Callable[[xr.Dataset, Mapping, int], xr.Dataset] = (
             lambda ds, _request, _call: ds
         )
@@ -217,6 +223,7 @@ class FakeCDSClient:
             request_id=f'job-{call}',
             status='successful',
             results_ready=True,
+            download_options={},
             download=lambda path: self._download(request, call, path),
         )
         self.jobs[remote.request_id] = remote
