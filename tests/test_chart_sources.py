@@ -74,10 +74,12 @@ def test_update_jobs_use_their_own_stores_and_credentials(tmp_path: Path, cache:
         )
         assert args[args.index('--work-dir') + 1] == '/var/lib/weatheasy'
         if source == 'era5':
+            assert '--reanalysis-recheck-days' not in args
             index = args.index('--bbox')
             assert args[index + 1 : index + 5] == ['56', '37', '55', '38']
         else:
             assert '--bbox' not in args
+            assert args[args.index('--reanalysis-recheck-days') + 1] == '30'
         assert container.get('envFrom', []) == (
             [{'secretRef': {'name': 'cds'}}] if source == 'era5' else []
         )
@@ -110,6 +112,29 @@ def test_update_only_chart_needs_no_other_sources(tmp_path: Path):
     manifests = list(yaml.safe_load_all(result.stdout))
     assert not any(m['kind'] == 'Deployment' for m in manifests)
     assert len([m for m in manifests if m['kind'] == 'CronJob']) == 1
+
+
+@pytest.mark.parametrize('days', [0, 45])
+def test_cfs2_download_uses_configured_recheck_window(tmp_path: Path, days: int):
+    result = render(
+        tmp_path,
+        {
+            'sources': {
+                'cfs2': {
+                    'store': 's3://weather/cfs2.zarr',
+                    'update': {
+                        'enabled': True,
+                        'reanalysisRecheckDays': days,
+                    },
+                }
+            },
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    job = next(m for m in yaml.safe_load_all(result.stdout) if m['kind'] == 'CronJob')
+    spec = job['spec']['jobTemplate']['spec']['template']['spec']
+    args = spec['containers'][0]['args']
+    assert args[args.index('--reanalysis-recheck-days') + 1] == str(days)
 
 
 def test_working_downloads_use_existing_pvc_without_extra_jobs(tmp_path: Path):

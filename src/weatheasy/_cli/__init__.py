@@ -149,6 +149,13 @@ def _add_download(groups: _SubParsersAction[ArgumentParser]) -> None:
             default=7,
             help='retention of unneeded working files in days; needed files are always retained',
         )
+        if source == 'cfs2':
+            sub.add_argument(
+                '--reanalysis-recheck-days',
+                type=int,
+                default=30,
+                help='recheck incomplete reanalysis days within this many past days; 0 disables',
+            )
         if source == 'era5':
             sub.add_argument(
                 '--max-pending-requests',
