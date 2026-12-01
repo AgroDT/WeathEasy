@@ -535,6 +535,8 @@ ERA5_VARS: dict[str, Era5Var] = {
 
 # Variables derived from multiple ERA5 inputs (computed in download.py)
 ERA5_DERIVED_INFO: dict[str, VarInfo] = {
+    'DPT': VarInfo(en='Daily mean dew point, degC', ru='Daily mean dew point, degC'),
+    'EA': VarInfo(en='Daily mean vapor pressure, kPa', ru='Daily mean vapor pressure, kPa'),
     'WIND': VarInfo(
         en='Daily mean wind speed at 10 m, m/s', ru='Средняя скорость ветра на 10 м, м/с'
     ),

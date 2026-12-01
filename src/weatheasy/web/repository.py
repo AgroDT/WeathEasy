@@ -8,7 +8,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 import numpy as np
-from anyio import CapacityLimiter, fail_after
+from anyio import CapacityLimiter, fail_after, to_thread
 
 from .reader import PointReader, PointSelection
 from weatheasy import const
@@ -121,6 +121,39 @@ class WeatherRepository(ABC):
     async def read(self, query: DataQuery) -> NDArray[np.float32]:
         """Collect batches for callers that need an in-memory result."""
         return np.concatenate([values async for values in self.stream(query)], axis=1)
+
+    async def agro_summary(
+        self,
+        source: str,
+        query: DataQuery,
+        *,
+        corrected: bool,
+        altitude: float | None = None,
+        gdd_base: float | None = None,
+    ) -> dict:
+        from weatheasy.agro_summary import point_summary  # noqa: PLC0415
+
+        coords = query['coords']
+        check_date_range(query['begin'], query['end'])
+        try:
+            with fail_after(self.read_timeout):
+                async with self.read_limiter:
+                    return await to_thread.run_sync(
+                        lambda: point_summary(
+                            self._reader.store,
+                            source,
+                            query['begin'],
+                            query['end'],
+                            latitude=coords.latitude,
+                            longitude=coords.longitude,
+                            corrected=corrected,
+                            altitude=altitude,
+                            gdd_base=gdd_base,
+                        ),
+                        abandon_on_cancel=True,
+                    )
+        except TimeoutError as exc:
+            raise StorageReadTimeoutError from exc
 
     async def stream(
         self, query: DataQuery, *, batch_days: int = 64

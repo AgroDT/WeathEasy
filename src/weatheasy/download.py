@@ -22,6 +22,7 @@ from weatheasy.storage import (
     group_attrs,
     group_exists,
     last_date,
+    open_dataset,
     prepare_dataset,
     recover_group,
     remove_group_attr,
@@ -335,12 +336,20 @@ def _repair_cfs2_reanalysis(
                     source_changed_from=earliest,
                     write_state='writing',
                 )
-        replace_blocks(
-            store,
-            f'reanalysis/{kind}',
-            (_daily_cfs2(available[day], kind, day) for day in ready),
-            work_dir=work_dir,
-        )
+        for field in ('TMIN', 'TMAX', 'WIND', 'DPT') if kind == 'flx' else ('RH',):
+            corrected_path = f'reanalysis/agro_correction/{field}'
+            if group_exists(store, corrected_path):
+                attrs = group_attrs(store, corrected_path)
+                earliest = min(str(ready[0]), str(attrs.get('source_changed_from') or ready[0]))
+                set_group_attrs(store, corrected_path, source_changed_from=earliest)
+        with open_dataset(store, f'reanalysis/{kind}') as existing:
+            template = existing.isel(time=slice(0, 1))
+            replace_blocks(
+                store,
+                f'reanalysis/{kind}',
+                (_daily_cfs2(available[day], kind, day, template) for day in ready),
+                work_dir=work_dir,
+            )
         _cfs2_incomplete_days(store, f'reanalysis/{kind}', remove=ready)
         _LOG.info('CFS2 %s: repaired %s previously incomplete days', kind, len(ready))
     for paths in available.values():
@@ -375,12 +384,34 @@ def _reanalysis_templates(
         if paths:
             for kind in groups:
                 if kind not in templates:
-                    templates[kind] = read_cfs2(paths[0], kind=kind)
+                    sample = read_cfs2(paths[0], kind=kind)
+                    templates[kind] = (
+                        sample.merge(_cfs_agro_samples(sample)) if kind == 'flx' else sample
+                    )
         sample_day += const.ONE_DAY
     if len(templates) < len(groups):
         msg = 'Cannot determine the reanalysis grid without any source files'
         raise ValueError(msg)
     return templates, prefetched
+
+
+def _cfs_agro_samples(frame: xr.Dataset) -> xr.Dataset:
+    """Derive wind and moisture at each source term before daily averaging."""
+    if not {'UGRD', 'VGRD', 'SPFH', 'PRES'}.issubset(frame):
+        return xr.Dataset()
+    wind = np.hypot(frame.UGRD, frame.VGRD)
+    q = frame.SPFH
+    ea = (q * frame.PRES / (0.622 + 0.378 * q)).where((q > 0) & (q < 1))
+    ratio = np.log(ea / 611.21)
+    # Surface pressure approximates pressure at 2 m.
+    dew = 240.97 * ratio / (17.502 - ratio)
+    return xr.Dataset(
+        {
+            'WIND': wind.assign_attrs(units='m/s', cell_methods='time: mean'),
+            'EA': (ea / 1000).assign_attrs(units='kPa', cell_methods='time: mean'),
+            'DPT': dew.assign_attrs(units='degC', cell_methods='time: mean'),
+        }
+    )
 
 
 def _daily_cfs2(
@@ -396,7 +427,7 @@ def _daily_cfs2(
     fields = [read_cfs2(path, kind=kind, product=product) for path in paths]
     bands = const.CFS2_FLX_BANDS if kind == 'flx' else const.CFS2_PGB_BANDS
     if len(paths) < len(const.CFS2_HHS):
-        if fields:
+        if fields and template is None:
             template = fields[0]
         if template is None:
             msg = 'Cannot determine the grid without any source files'
@@ -417,6 +448,11 @@ def _daily_cfs2(
                 attrs={**sample[name].attrs, 'cell_methods': f'time: {info.daily_stat.__name__}'},
             )
         daily = xr.Dataset(data, coords={axis: sample[axis] for axis in ('latitude', 'longitude')})
+        if kind == 'flx' and product == 'reanalysis':
+            derived = _cfs_agro_samples(combined)
+            names = [name for name in derived if template is None or name in template]
+            if names:
+                daily = daily.merge(derived[names].mean('time', skipna=False, keep_attrs=True))
     daily = daily.drop_vars('spatial_ref', errors='ignore')
     if 'time' in daily.dims:
         daily = daily.isel(time=0, drop=True)

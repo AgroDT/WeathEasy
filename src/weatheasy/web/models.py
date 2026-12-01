@@ -86,3 +86,18 @@ DecimalField = Annotated[float | None, Field()]
 CFS2DataItem = _data_item('CFS2DataItem', CFS2Var)
 CMIP6DataItem = _data_item('CMIP6DataItem', CMIP6Var)
 ERA5DataItem = _data_item('ERA5DataItem', ERA5Var)
+
+
+async def _agro_point_query(
+    query: _QueryBase,
+    *,
+    corrected: bool = False,
+    altitude: float | None = None,
+    gdd_base: float | None = None,
+):
+    return query, corrected, altitude, gdd_base
+
+
+AgroPointQuery = Annotated[
+    tuple[DataQuery, bool, float | None, float | None], Depends(_agro_point_query)
+]

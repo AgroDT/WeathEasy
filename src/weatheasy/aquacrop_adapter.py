@@ -37,7 +37,7 @@ def saturation_vapour_pressure(temperature: ArrayLike) -> NDArray[np.float64]:
     return np.asarray(0.6108 * np.exp(17.27 * t / (t + 237.3)))
 
 
-def extraterrestrial_radiation(latitude: float, day_of_year: ArrayLike) -> NDArray[np.float64]:
+def extraterrestrial_radiation(latitude: ArrayLike, day_of_year: ArrayLike) -> NDArray[np.float64]:
     """Daily Ra (MJ/m²/day), equations 21–25; latitude in degrees.
 
     Clipping the sunset cosine handles polar night/day. FAO-56 notes limited

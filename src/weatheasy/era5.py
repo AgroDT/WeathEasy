@@ -23,6 +23,7 @@ from weatheasy.storage import (
     group_exists,
     last_date,
     open_dataset,
+    recover_group,
     set_group_attrs,
 )
 from weatheasy.util import utc_now
@@ -135,6 +136,14 @@ def _prepare_months(
 ) -> None:
     month = first.replace(day=1)
     capacity = 128 - count % 128
+    legacy_fields = ()
+    if count:
+        if group_attrs(store, 'daily').get('write_state') != 'complete':
+            recover_group(store, 'daily')
+        with open_dataset(store, 'daily') as existing:
+            legacy_fields = tuple(name for name in ('DPT', 'EA') if name not in existing)
+    elif stage.written:
+        legacy_fields = tuple(name for name in ('DPT', 'EA') if name not in stage.template)
     while next_month(month) <= latest:
         started = time.monotonic()
         inputs.plan(month, latest)
@@ -145,9 +154,10 @@ def _prepare_months(
             for index, day in enumerate(
                 _daily_batches(main, boundary, month, inputs.bbox, begin=first)
             ):
+                prepared = day.drop_vars(legacy_fields, errors='ignore')
                 if index == 0:
-                    stage.check_compatible(day)
-                stage.append(day)
+                    stage.check_compatible(prepared)
+                stage.append(prepared)
                 if stage.written == capacity:
                     publish_stage(stage, store)
                     capacity = 128
