@@ -226,6 +226,14 @@ def _prepare_months(
     store = inputs.jobs.store
     month = first.replace(day=1)
     capacity = 128 - count % 128
+    legacy_fields = ()
+    if count:
+        if group_attrs(store, 'daily').get('write_state') != 'complete':
+            recover_group(store, 'daily')
+        with open_dataset(store, 'daily') as existing:
+            legacy_fields = tuple(name for name in ('DPT', 'EA') if name not in existing)
+    elif stage.written:
+        legacy_fields = tuple(name for name in ('DPT', 'EA') if name not in stage.template)
     while first < latest:
         started = time.monotonic()
         begin = max(month, request_first)
@@ -242,9 +250,10 @@ def _prepare_months(
             validate_boundary(main, boundary)
             _validate_midnight(boundary, last + const.ONE_DAY)
             for index, day in enumerate(_daily_batches(main, boundary, first, last, inputs.bbox)):
+                prepared = day.drop_vars(legacy_fields, errors='ignore')
                 if index == 0:
-                    stage.check_compatible(day)
-                stage.append(day)
+                    stage.check_compatible(prepared)
+                stage.append(prepared)
                 if stage.written == capacity:
                     publish_stage(stage, store)
                     capacity = 128
@@ -424,10 +433,27 @@ def _finalize_months(
                 validate_boundary(main, boundary)
                 end = next_month(month) - const.ONE_DAY
                 _validate_midnight(boundary, end + const.ONE_DAY)
+                with open_dataset(jobs.store, 'daily') as existing:
+                    legacy_fields = tuple(name for name in ('DPT', 'EA') if name not in existing)
+                paths = (
+                    'correction',
+                    *(
+                        f'agro_correction/{field}'
+                        for field in ('TMIN', 'TMAX', 'WIND', 'RH', 'DPT')
+                    ),
+                )
+                for path in paths:
+                    if group_exists(jobs.store, path):
+                        changed = group_attrs(jobs.store, path).get('source_changed_from')
+                        earliest = min(str(month), str(changed or month))
+                        set_group_attrs(
+                            jobs.store, path, source_changed_from=earliest, write_state='writing'
+                        )
+                days = _daily_batches(main, boundary, month, end, bbox)
                 replace_blocks(
                     jobs.store,
                     'daily',
-                    _daily_batches(main, boundary, month, end, bbox),
+                    (day.drop_vars(legacy_fields, errors='ignore') for day in days),
                     work_dir=inputs.cache.root,
                 )
             finally:

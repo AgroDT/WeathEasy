@@ -1460,9 +1460,12 @@ def test_finalization_verifies_boundary_and_replaces_only_the_provisional_month(
         np.testing.assert_allclose(ds.TMP.sel(time='2000-01'), 20, atol=1e-5)
         np.testing.assert_allclose(ds.PRATE.sel(time='2000-01-31') * 86400, 8)
 
+    corrected = root.require_group('agro_correction/TMAX')
+    corrected.attrs['source_changed_from'] = '2000-01-15'
     newly_final = True
     monkeypatch.setattr(era5, 'utc_now', lambda: datetime(2000, 4, 13, tzinfo=UTC))
     era5.download_era5_data(root.store, bbox=bbox)
+    assert root['agro_correction/TMAX'].attrs['source_changed_from'] == '2000-01-01'
     assert '2000-01-01' not in root[''].attrs['era5_provisional_months']
     with open_dataset(root.store, 'daily') as ds:
         np.testing.assert_allclose(ds.TMP.sel(time='2000-01'), 30, atol=1e-5)

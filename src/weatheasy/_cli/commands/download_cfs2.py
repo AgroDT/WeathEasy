@@ -1,15 +1,17 @@
 import logging
 from argparse import Namespace
+from os import getenv
 
 from weatheasy import download
 from weatheasy._cli._storage import Storage
 
 
 def run(args: Namespace) -> None:
+    agro_artifacts = getattr(args, 'agro_artifacts', None) or getenv('WEATHEASY_AGRO_ARTIFACTS')
     if (args.artifacts is None) != (args.dem is None):
         msg = 'Forecast correction requires both --artifacts and --dem'
         raise ValueError(msg)
-    storage = Storage(args.store, args.download_cache, args.dem, args.artifacts)
+    storage = Storage(args.store, args.download_cache, args.dem, args.artifacts, agro_artifacts)
     cache = storage.files(args.download_cache) if args.download_cache else None
     download.download_cfs2_data(
         storage.store(args.store),
@@ -19,6 +21,10 @@ def run(args: Namespace) -> None:
         proxy=args.proxy,
         reanalysis_recheck_days=args.reanalysis_recheck_days,
     )
+    if agro_artifacts:
+        from weatheasy._cli.commands.agro_apply import apply_downloaded  # noqa: PLC0415
+
+        apply_downloaded('cfs2', args.store, agro_artifacts, storage)
     if args.artifacts is None:
         return
     # Imported here: plain downloads do not need the correction extra.

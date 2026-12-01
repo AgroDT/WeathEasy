@@ -48,6 +48,7 @@ def _build_parser() -> ArgumentParser:
     _add_query(groups)
     _add_download(groups)
     _add_correction(groups)
+    _add_agro(groups)
     _add_emdna(groups)
     return parser
 
@@ -153,6 +154,10 @@ def _add_download(groups: _SubParsersAction[ArgumentParser]) -> None:
             default=7,
             help='retention of unneeded working files in days; needed files are always retained',
         )
+        if source in ('era5', 'cfs2'):
+            sub.add_argument(
+                '--agro-artifacts', help='apply validated daily weather models after ingest'
+            )
         if source == 'cfs2':
             sub.add_argument(
                 '--reanalysis-recheck-days',
@@ -383,3 +388,38 @@ def _add_emdna(groups: _SubParsersAction[ArgumentParser]) -> None:
         sub.add_argument(
             '--search-radius', type=float, default=400.0, help='station search radius in km'
         )
+
+
+def _add_agro(groups: _SubParsersAction[ArgumentParser]) -> None:
+    agro = groups.add_parser('agro', help='train daily weather models and compare agroclimate')
+    actions = agro.add_subparsers(required=True)
+    for action in ('train', 'apply', 'compare', 'point'):
+        sub = actions.add_parser(action)
+        sub.set_defaults(handler='agro_' + action)
+        sub.add_argument('source', choices=('era5', 'cfs2'))
+        _store(sub, required=True)
+        if action in ('train', 'apply'):
+            sub.add_argument('--artifacts', required=True)
+        if action == 'train':
+            sub.add_argument('--stations', required=True, help='station observations Parquet')
+            sub.add_argument('--only', choices=('TMIN', 'TMAX', 'WIND', 'RH', 'DPT'))
+            for name, value in (
+                ('train-begin', '2000-01-01'),
+                ('train-end', '2019-12-31'),
+                ('test-begin', '2020-01-01'),
+                ('test-end', '2025-12-31'),
+            ):
+                sub.add_argument('--' + name, type=date.fromisoformat, default=value)
+        if action in ('compare', 'point'):
+            sub.add_argument('begin', type=date.fromisoformat)
+            sub.add_argument('end', type=date.fromisoformat)
+        if action == 'compare':
+            sub.add_argument('--boundary', required=True, type=Path, help='Russia WGS84 GeoJSON')
+            sub.add_argument('--dem', help='prepared elevation Zarr for national ET0')
+            sub.add_argument('--gdd-base', type=float, help='base temperature in degC for GDD')
+        if action == 'point':
+            sub.add_argument('latitude', type=float)
+            sub.add_argument('longitude', type=float)
+            sub.add_argument('--corrected', action='store_true')
+            sub.add_argument('--altitude', type=float, help='metres above sea level for ET0')
+            sub.add_argument('--gdd-base', type=float, help='base temperature in degC for GDD')
