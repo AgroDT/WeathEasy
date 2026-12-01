@@ -39,6 +39,7 @@ def _build_parser() -> ArgumentParser:
     add_store_argument(listing, required=True)
     _add_query(groups)
     _add_download(groups)
+    _add_agro(groups)
     return parser
 
 
@@ -161,3 +162,26 @@ def _add_download(groups: _SubParsersAction[ArgumentParser]) -> None:
                     'crossing; omitted covers the globe'
                 ),
             )
+
+
+def _add_agro(groups: _SubParsersAction[ArgumentParser]) -> _SubParsersAction[ArgumentParser]:
+    agro = groups.add_parser('agro', help='calculate agroclimate summaries')
+    actions = agro.add_subparsers(required=True)
+    sub = actions.add_parser('point', help='calculate an agroclimate summary at a point')
+    sub.set_defaults(handler=lazy_command('weatheasy._cli.commands.agro_point'), parser=sub)
+    sub.add_argument('source', choices=('era5', 'cfs2'))
+    add_store_argument(sub, required=True)
+    sub.add_argument('begin', type=date.fromisoformat)
+    sub.add_argument('end', type=date.fromisoformat)
+    sub.add_argument('latitude', type=float)
+    sub.add_argument('longitude', type=float)
+    for role in ('TMIN', 'TMAX', 'RH', 'WIND', 'DPT', 'PRES', 'DSWRF', 'EA', 'LHTFL', 'PEVPR'):
+        sub.add_argument(f'--{role.lower()}', dest=role, metavar='NAME', help=f'field for {role}')
+    sub.add_argument('--temperature', dest='TMP', metavar='NAME', help='field for TMP')
+    sub.add_argument('--precipitation', dest='PRATE', metavar='NAME', help='field for PRATE')
+    sub.add_argument(
+        '--soil-water', dest='SOILW_0-0.1m', metavar='NAME', help='field for SOILW_0-0.1m'
+    )
+    sub.add_argument('--altitude', type=float, help='metres above sea level for ET0')
+    sub.add_argument('--gdd-base', type=float, help='base temperature in degC for GDD')
+    return actions

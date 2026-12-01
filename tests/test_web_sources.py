@@ -163,6 +163,7 @@ def test_only_configured_routes_and_schemas_are_registered(enabled: list[str], t
     schema = app.openapi()
     expected_paths = {'/variables', '/startupz', '/readyz', '/livez'}
     expected_paths.update(f'/{source}' for source in enabled)
+    expected_paths.update(f'/{source}/agroclimate' for source in enabled if source != 'cmip6')
     assert set(schema['paths']) == expected_paths
     if enabled:
         row = schema['components']['schemas']['DataItem']

@@ -141,7 +141,7 @@ servers, and (possibly) star positions.
 
 | Command | Required extra for local data |
 | --- | --- |
-| `query`, `list-vars`, `download cmip6` | Base package |
+| `query`, `list-vars`, `download cmip6`, `agro point` | Base package |
 | `download cfs2`, `download era5` | `prepare` |
 
 All CLI commands can be invoked as `weatheasy ...` or `python -m weatheasy ...`.
@@ -587,6 +587,36 @@ CMIP6 temperature is K, CFS2 and ERA5 temperature is °C. CFS2 pressure is Pa
 and ERA5 pressure is hPa.
 
 ### Agroclimate summaries
+
+The point command calculates summaries on demand from a prepared `era5` or `cfs2`
+store and prints JSON. Dates are inclusive. The store does not retain the results.
+
+#### Point summaries
+
+```sh
+weatheasy agro point era5 --store ./era5.zarr 2020-01-01 2020-12-31 56.9 35.9 \
+    --temperature TMP --precipitation PRATE --altitude 150 --gdd-base 5
+```
+
+Coordinates are latitude followed by longitude in WGS84 degrees. By default,
+the command uses the standard fields present in the store. To select a different
+published field, use its name, for example `--precipitation local_rain`.
+The selected array must have compatible units and cover the point. Missing
+days remain missing. Check `coverage` for each input's array name and valid
+day count, and compare that count with `expected_days`.
+
+The HTTP endpoints `GET /era5/agroclimate` and `GET /cfs2/agroclimate` take
+`lat`, `lon`, `begin` and `end`. They accept the same input names as the CLI,
+for example `&temperature=TMP&precipitation=local_rain`. Use underscores in
+HTTP parameter names such as `soil_water` and `gdd_base`.
+
+Supply elevation in metres above sea level with `--altitude` for mean daily
+FAO-56 reference evapotranspiration (`ET0_AVG`). Supply a base temperature
+in °C with `--gdd-base` for growing degree days (`GDD`). The calculation sums
+`max(0, (TMIN + TMAX) / 2 - base)` over the interval. Crop models may use
+different thermal time calculations.
+
+#### Python library
 
 `AgroClimateCalculator` is a separate Python library interface for summarizing an
 already selected daily interval. It reports mean actual evapotranspiration and

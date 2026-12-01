@@ -66,3 +66,46 @@ class DataItem(BaseModel):
     model_config: ClassVar[ConfigDict] = {'extra': 'allow'}
     __pydantic_extra__: dict[str, float | None] = Field(init=False)
     date_: date = Field(alias='date')
+
+
+async def _agro_point_query(
+    query: _QueryBase,
+    *,
+    temperature: str | None = None,
+    precipitation: str | None = None,
+    tmin: str | None = None,
+    tmax: str | None = None,
+    rh: str | None = None,
+    wind: str | None = None,
+    dpt: str | None = None,
+    pres: str | None = None,
+    dswrf: str | None = None,
+    ea: str | None = None,
+    lhtfl: str | None = None,
+    pevpr: str | None = None,
+    soil_water: str | None = None,
+    altitude: float | None = None,
+    gdd_base: float | None = None,
+):
+    names = {
+        'TMP': temperature,
+        'PRATE': precipitation,
+        'TMIN': tmin,
+        'TMAX': tmax,
+        'RH': rh,
+        'WIND': wind,
+        'DPT': dpt,
+        'PRES': pres,
+        'DSWRF': dswrf,
+        'EA': ea,
+        'LHTFL': lhtfl,
+        'PEVPR': pevpr,
+        'SOILW_0-0.1m': soil_water,
+    }
+    variables = {role: name for role, name in names.items() if name is not None}
+    return query, variables, altitude, gdd_base
+
+
+AgroPointQuery = Annotated[
+    tuple[PointLocation, dict[str, str], float | None, float | None], Depends(_agro_point_query)
+]

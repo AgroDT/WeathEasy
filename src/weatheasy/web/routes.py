@@ -61,3 +61,25 @@ async def get_era5_data(
     query: mls.PointQuery, settings: SettingsDependency, repository: ERA5RepositoryDependency
 ) -> StreamingResponse:
     return await ctr.data_response(repository, query, settings)
+
+
+@cfs2_router.get('/cfs2/agroclimate')
+async def cfs2_agroclimate(
+    request: mls.AgroPointQuery,
+    repository: CFS2RepositoryDependency,
+) -> dict:
+    query, variables, altitude, gdd_base = request
+    return await repository.agro_summary(
+        query, variables=variables, altitude=altitude, gdd_base=gdd_base
+    )
+
+
+@era5_router.get('/era5/agroclimate')
+async def era5_agroclimate(
+    request: mls.AgroPointQuery,
+    repository: ERA5RepositoryDependency,
+) -> dict:
+    query, variables, altitude, gdd_base = request
+    return await repository.agro_summary(
+        query, variables=variables, altitude=altitude, gdd_base=gdd_base
+    )

@@ -6,7 +6,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
-from anyio import CapacityLimiter, fail_after
+from anyio import CapacityLimiter, fail_after, to_thread
 
 from .reader import PointReader, PointSelection
 from weatheasy import const
@@ -17,18 +17,18 @@ from weatheasy.error import (
     S3ImportError,
 )
 from weatheasy.query import check_date_range
-from weatheasy.storage import get_store
+from weatheasy.storage import StorageError, get_store
 from weatheasy.web.config import DEFAULT_STORAGE_OPERATION_TIMEOUT, DEFAULT_STORAGE_READ_TIMEOUT
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Mapping
 
     from numpy.typing import NDArray
     from s3fs import S3FileSystem
     from zarr.abc.store import Store
 
-    from .models import DataQuery
+    from .models import DataQuery, PointLocation
 
 
 class StorageReadTimeoutError(TimeoutError):
@@ -121,6 +121,51 @@ class WeatherRepository:
     async def read(self, query: DataQuery) -> NDArray[np.float32]:
         """Collect batches for callers that need an in-memory result."""
         return np.concatenate([values async for values in self.stream(query)], axis=1)
+
+    async def agro_summary(
+        self,
+        query: PointLocation,
+        *,
+        variables: Mapping[str, str] | None = None,
+        altitude: float | None = None,
+        gdd_base: float | None = None,
+    ) -> dict:
+        from weatheasy.agro_summary import (  # noqa: PLC0415
+            METRICS,
+            input_groups,
+            summarize_point,
+            summary_days,
+        )
+
+        begin, end = query['begin'], query['end']
+        check_date_range(begin, end)
+        try:
+            with fail_after(self.read_timeout):
+                async with self.read_limiter:
+                    snapshot = await self.catalog()
+                    if snapshot is None:
+                        msg = f'{self.source} weather store is unavailable'
+                        raise StorageError(msg)
+                    inputs = snapshot.inputs(METRICS, variables, required=False)
+                    series = {}
+                    for path, names in input_groups(inputs).items():
+                        group = await self._reader.group(path)
+                        selection = await self._reader.prepare(group, query['coords'], names)
+                        series.update(await selection.read_named(begin, end))
+                return await to_thread.run_sync(
+                    lambda: summarize_point(
+                        self.source,
+                        summary_days(begin, end),
+                        series,
+                        inputs,
+                        latitude=query['coords'].latitude,
+                        altitude=altitude,
+                        gdd_base=gdd_base,
+                    ),
+                    limiter=self.read_limiter,
+                )
+        except TimeoutError as exc:
+            raise StorageReadTimeoutError from exc
 
     async def stream(
         self, query: DataQuery, *, batch_days: int = 64
