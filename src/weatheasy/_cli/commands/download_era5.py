@@ -14,5 +14,4 @@ def run(args: Namespace) -> None:
         work_max_age_days=args.work_max_age_days,
         proxy=args.proxy,
         bbox=tuple(args.bbox) if args.bbox else None,
-        max_pending_requests=args.max_pending_requests,
     )

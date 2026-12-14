@@ -67,6 +67,9 @@ def test_update_jobs_use_their_own_stores_and_credentials(tmp_path: Path, cache:
     assert {j['metadata']['name'] for j in jobs} == {'test-weatheasy-cfs2', 'test-weatheasy-era5'}
     for job in jobs:
         source = job['metadata']['name'].rsplit('-', 1)[1]
+        if source == 'era5':
+            assert job['spec']['schedule'] == '0 6 * * *'
+            assert job['spec']['concurrencyPolicy'] == 'Forbid'
         spec = job['spec']['jobTemplate']['spec']['template']['spec']
         containers = spec.get('initContainers', []) + spec['containers']
         assert len(containers) == (2 if source == 'era5' else 1)

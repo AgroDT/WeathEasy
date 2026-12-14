@@ -140,6 +140,11 @@ one CronJob owns downloading and optional correction:
    container then runs `weatheasy correction apply SOURCE` against the same store.
    Failed downloading prevents correction from starting.
 
+The ERA5 schedule defaults to daily at 06:00 UTC. Historical months use whole-month
+requests. Recent updates append the available UTC days through the day before the latest
+available midnight. The downloader keeps one CDS job in the queue or in execution and
+can download a completed GRIB while CDS processes the next request.
+
 Jobs use `restartPolicy: Never`: a failed Pod is retried by the Job controller,
 rerunning the sequence and recovering from durable published state. Local GRIB
 and NetCDF scratch files are discarded with the Pod. Adjust `backoffLimit`,
@@ -256,7 +261,7 @@ remain extensible and are validated by Kubernetes.
 | `sources.cfs2.update.correction.resources` | object | `{}` | Correction container resource requests and limits. |
 | `sources.era5.store` | string | `""` | Independent ERA5 Zarr store URI; empty disables this source. |
 | `sources.era5.update.enabled` | boolean | `false` | Create the source CronJob. |
-| `sources.era5.update.schedule` | string | `"0 6 10 * *"` | Cron schedule. |
+| `sources.era5.update.schedule` | string | `"0 6 * * *"` | Cron schedule. |
 | `sources.era5.update.timeZone` | string | `"Etc/UTC"` | Schedule time zone. |
 | `sources.era5.update.suspend` | boolean | `false` | Pause scheduled runs; does not stop active Jobs. |
 | `sources.era5.update.backoffLimit` | integer | `2` | Job retry limit. |

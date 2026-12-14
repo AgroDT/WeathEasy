@@ -502,7 +502,11 @@ def _replace_staged(array: zarr.Array, values: np.memmap, indices: np.ndarray) -
             spatial = (slice(lat, lat + lat_step), slice(lon, lon + lon_step))
             selection = (slice(start, stop), *spatial)
             block = np.asarray(array[selection])
-            block[indices[selected] - start] = values[(selected, *spatial)]
+            rows = indices[selected] - start
+            replacement = values[(selected, *spatial)]
+            if np.array_equal(block[rows], replacement, equal_nan=True):
+                continue
+            block[rows] = replacement
             array[selection] = block
 
 

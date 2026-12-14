@@ -169,7 +169,7 @@ sources:
       # Create the source CronJob.
       enabled: false
       # Cron schedule.
-      schedule: 0 6 10 * *
+      schedule: 0 6 * * *
       # Schedule time zone.
       timeZone: Etc/UTC
       # Pause scheduled runs; does not stop active Jobs.

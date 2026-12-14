@@ -168,12 +168,6 @@ def _add_download(groups: _SubParsersAction[ArgumentParser]) -> None:
             sub.add_argument('--dem', help='DEM Zarr path or s3:// URI for forecast correction')
         if source == 'era5':
             sub.add_argument(
-                '--max-pending-requests',
-                type=int,
-                default=3,
-                help='maximum outstanding CDS requests',
-            )
-            sub.add_argument(
                 '--bbox',
                 type=float,
                 nargs=4,
