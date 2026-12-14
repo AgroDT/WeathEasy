@@ -1,8 +1,8 @@
 # WeathEasy Helm chart
 
 The chart runs the web API with uvicorn and updates prepared weather data through
-`weatheasy download`. It requires Kubernetes
-1.27 or later. There are no chart dependencies.
+`weatheasy download`. It requires Kubernetes 1.27 or later and has no chart
+dependencies.
 
 ## Configure and render
 
@@ -10,9 +10,9 @@ The image tag defaults to `appVersion` from `Chart.yaml`: currently
 `ghcr.io/agrodt/weatheasy:0.3.0`, for the upcoming release. Set `image.tag` to
 override the default.
 
-Copy [examples/s3.yaml](examples/s3.yaml), then set each source store, S3 endpoint,
-and schedules. The
-resource settings and bounding box in that file are examples, not sizing guidance.
+Copy [examples/s3.yaml](examples/s3.yaml), then set the S3 endpoint, source stores
+and download schedules. Adjust the example resource settings and bounding box
+for your workloads.
 
 ```sh
 cp charts/weatheasy/examples/s3.yaml weatheasy-values.yaml
@@ -44,7 +44,7 @@ helm template weatheasy charts/weatheasy -f charts/weatheasy/examples/era5-only.
 Enable `sources.era5.update.enabled` only if this deployment should download data.
 An existing prepared store needs S3 read access; CDS credentials are needed only
 for ERA5 downloads.
-Local paths belong to local CLI usage. CMIP6 preparation is a separate workflow.
+Run CMIP6 preparation separately.
 
 The API is exposed through a ClusterIP Service by default. External publication
 is optional (see below). You can access the Service locally with:
@@ -130,14 +130,19 @@ needed by WeathEasy itself.
 
 ## Scheduled updates
 
-Scheduled CFS2 and ERA5 updates are disabled in the default values. For each enabled source,
-one CronJob runs `weatheasy download SOURCE`.
+Scheduled CFS2 and ERA5 updates are disabled by default. Each enabled source
+gets one CronJob that runs `weatheasy download SOURCE`.
 
-Jobs use `restartPolicy: Never`: a failed Pod is retried by the Job controller,
-resuming downloads from published state. Local GRIB
-and NetCDF scratch files are discarded with the Pod. Adjust `backoffLimit`,
-resources and scratch limits for your data volume. A large initial load may span
-many scheduled intervals; subsequent runs are skipped while it is active.
+The ERA5 schedule defaults to daily at 06:00 UTC. Historical months use whole-month
+requests. Recent updates append the available UTC days through the day before the latest
+available midnight. The downloader keeps one CDS job in the queue or in execution and
+can download a completed GRIB while CDS processes the next request.
+
+Jobs use `restartPolicy: Never`. After a Pod fails, the Job controller starts a
+new Pod that resumes downloads from published state. By default, local GRIB and
+NetCDF scratch files are discarded with the Pod. Adjust `backoffLimit`, resources
+and scratch limits for your data volume. A large initial load may span many
+scheduled intervals. Subsequent runs are skipped while it is active.
 
 `concurrencyPolicy: Forbid` prevents scheduled runs of the same CronJob from
 interleaving. CFS2 and ERA5 write separate stores and can run independently.
@@ -148,7 +153,7 @@ created Job or an external writer at the same source groups concurrently.
 Schedules use `timeZone`, defaulting to `Etc/UTC`. To pause scheduled work, set
 `sources.SOURCE.update.suspend: true`. This does not stop an already running Job.
 
-`startingDeadlineSeconds` limits how late a scheduled run may start;
+`startingDeadlineSeconds` limits how late a scheduled run may start.
 `activeDeadlineSeconds` limits total Job duration, including retries.
 Both default to `null`, so long initial loads have no deadline.
 Set `successfulJobsHistoryLimit` and `failedJobsHistoryLimit` to control retained
@@ -245,7 +250,7 @@ remain extensible and are validated by Kubernetes.
 | `sources.cfs2.update.extraEnv` | array | `[]` | Source-specific EnvVar entries, appended to global entries. |
 | `sources.era5.store` | string | `""` | Independent ERA5 Zarr store URI; empty disables this source. |
 | `sources.era5.update.enabled` | boolean | `false` | Create the source CronJob. |
-| `sources.era5.update.schedule` | string | `"0 6 10 * *"` | Cron schedule. |
+| `sources.era5.update.schedule` | string | `"0 6 * * *"` | Cron schedule. |
 | `sources.era5.update.timeZone` | string | `"Etc/UTC"` | Schedule time zone. |
 | `sources.era5.update.suspend` | boolean | `false` | Pause scheduled runs; does not stop active Jobs. |
 | `sources.era5.update.backoffLimit` | integer | `2` | Job retry limit. |

@@ -18,6 +18,30 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+def is_final_grib(path: Path) -> bool:
+    """Verify every message, including the following midnight, is consolidated."""
+    from eccodes import (  # noqa: PLC0415
+        codes_get,
+        codes_grib_new_from_file,
+        codes_is_defined,
+        codes_release,
+    )
+
+    with path.open('rb') as stream:
+        message = codes_grib_new_from_file(stream, headers_only=True)
+        if message is None:
+            return False
+        while message is not None:
+            try:
+                key = 'experimentVersionNumber'
+                if not codes_is_defined(message, key) or codes_get(message, key, str) != '0001':
+                    return False
+            finally:
+                codes_release(message)
+            message = codes_grib_new_from_file(stream, headers_only=True)
+    return True
+
+
 def read_grib(path: Path, required: set[str]) -> xr.Dataset:
     from cfgrib.xarray_plugin import CfGribBackend  # noqa: PLC0415
 
