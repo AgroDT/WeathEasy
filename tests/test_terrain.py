@@ -1,7 +1,9 @@
 """Terrain preparation protects spatial aggregation and reusable feature contracts."""
 
+from collections.abc import Callable
 from pathlib import Path
 
+import aiohttp
 import numpy as np
 import pandas as pd
 import pytest
@@ -306,3 +308,95 @@ def test_prepare_dem_rejects_same_remote_target_before_reading(tmp_path: Path):
     )
     with pytest.raises(ValueError, match='must be separate'):
         terrain.prepare_dem(ERA5, weather(tmp_path, ERA5), left, right, overwrite=True)
+
+
+def track_reads(monkeypatch: pytest.MonkeyPatch, record: Callable[[str], None]):
+    original = MemoryStore.get
+    original_sync = MemoryStore.get_sync
+
+    async def read(self: MemoryStore, key: str, *args, **kwargs):
+        if key.startswith('height/c/'):
+            record(key)
+        return await original(self, key, *args, **kwargs)
+
+    def read_sync(self: MemoryStore, key: str, *args, **kwargs):
+        if key.startswith('height/c/'):
+            record(key)
+        return original_sync(self, key, *args, **kwargs)
+
+    monkeypatch.setattr(MemoryStore, 'get', read)
+    monkeypatch.setattr(MemoryStore, 'get_sync', read_sync)
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_station_reads_only_required_chunks_once(monkeypatch: pytest.MonkeyPatch, *, reverse: bool):
+    store = native_dem(reverse=reverse, north_gradient=-12)
+    reads = []
+    track_reads(monkeypatch, reads.append)
+    # (4,4) and (5,3) share blocks across a row boundary without needing (1,1).
+    rows = np.array([4, 5, 0])
+    cols = np.array([4, 3, 0])
+    if reverse:
+        rows, cols = 12 - rows, 12 - cols
+    observations = pd.DataFrame({'lat': 53.75 + rows * 0.25, 'lon': 35.75 + cols * 0.25})
+    result = terrain.prepare_station_terrain(
+        observations, store, elevation='height', x='east', y='north'
+    )
+    assert sorted(reads) == ['height/c/0/0', 'height/c/0/1', 'height/c/1/0']
+    np.testing.assert_allclose(
+        result.elevation, 100 + 8 * (result.lon - 37) - 12 * (result.lat - 55)
+    )
+    np.testing.assert_allclose(result.slope_sn, -12 / (6371000 * np.pi / 180), rtol=1e-5)
+    np.testing.assert_allclose(
+        result.slope_we, 8 / (6371000 * np.pi / 180 * np.cos(np.deg2rad(result.lat))), rtol=1e-5
+    )
+
+
+@pytest.mark.parametrize('failures', [2, 4])
+def test_station_disconnect_retries_only_failed_chunk(
+    monkeypatch: pytest.MonkeyPatch, failures: int
+):
+    store = native_dem()
+    observations = pd.DataFrame({'lat': [54.25, 55.5], 'lon': [36.25, 36.25]})
+    reads = []
+    delays = []
+
+    def record(key: str):
+        reads.append(key)
+        if key == 'height/c/1/0' and reads.count(key) <= failures:
+            raise aiohttp.ServerDisconnectedError
+
+    track_reads(monkeypatch, record)
+    monkeypatch.setattr(terrain, 'sleep', delays.append)
+
+    def prepare():
+        return terrain.prepare_station_terrain(
+            observations, store, elevation='height', x='east', y='north'
+        )
+
+    if failures == 4:
+        with pytest.raises(aiohttp.ServerDisconnectedError, match=r'chunk .*\(1, 0\), attempt 4'):
+            prepare()
+        assert delays == [1, 2, 4]
+    else:
+        np.testing.assert_array_equal(prepare().elevation, [94, 94])
+        assert delays == [1, 2]
+    assert reads == ['height/c/0/0'] + ['height/c/1/0'] * (len(delays) + 1)
+
+
+def test_station_gradients_match_full_irregular_dem_with_missing_cells():
+    lats = np.array([53.0, 53.1, 53.4, 54.0, 54.2])
+    lons = np.array([35.0, 35.2, 35.3, 35.8])
+    heights = np.arange(20, dtype=np.float32).reshape(5, 4) ** 2
+    heights[2, 2] = np.nan
+    ds = xr.Dataset({'elevation': (('y', 'x'), heights)}, coords={'y': lats, 'x': lons})
+    store = MemoryStore()
+    ds.isel(y=slice(None, None, -1)).to_zarr(
+        store, zarr_format=3, consolidated=False, encoding={'elevation': {'chunks': (3, 2)}}
+    )
+    observations = pd.DataFrame({'lat': np.repeat(lats, 4), 'lon': np.tile(lons, 5)})
+    result = terrain.prepare_station_terrain(observations, store)
+    reference = np.nan_to_num(heights)
+    we, sn = terrain._slopes(reference, lats, lons)
+    for name, expected in [('elevation', reference), ('slope_we', we), ('slope_sn', sn)]:
+        np.testing.assert_array_equal(result[name], expected.ravel())

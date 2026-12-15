@@ -505,6 +505,12 @@ weatheasy correction prepare-stations --stations ./stations.parquet \
     --output ./stations-terrain.parquet
 ```
 
+`prepare-stations` reads each required elevation chunk once per run, including
+neighbors needed for the two slope components. If a connection drops, a read
+times out, or the server returns HTTP 408, 429, 500, 502, 503 or 504, it retries
+only the affected chunk after 1, 2 and 4 seconds. Chunk indices in diagnostics
+follow increasing latitude and longitude, starting at zero.
+
 For HTTP(S), `--dem-headers-file` reads a JSON object of string headers, for example
 `{"Authorization": "Bearer TOKEN"}` in `/run/secrets/dem-headers.json`. Supply
 only the file path on the command line. Basic authorization headers and custom

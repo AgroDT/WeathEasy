@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+from bisect import bisect_right
 from contextlib import contextmanager
 from itertools import pairwise
+from time import sleep
 from typing import TYPE_CHECKING
 
+import aiohttp
 import numpy as np
 import rioxarray
 import xarray as xr
@@ -222,6 +226,45 @@ def prepare_dem(
     zarr.consolidate_metadata(output_store)
 
 
+def _read_station_chunk(
+    field: xr.DataArray, rows: slice, cols: slice, chunk: tuple[int, int]
+) -> np.ndarray:
+    attempt = 1
+    while True:
+        try:
+            return field.isel(latitude=rows, longitude=cols).to_numpy()
+        except (aiohttp.ClientError, TimeoutError, ConnectionResetError) as exc:
+            transient = isinstance(
+                exc,
+                (
+                    aiohttp.ServerDisconnectedError,
+                    aiohttp.ClientPayloadError,
+                    TimeoutError,
+                    ConnectionResetError,
+                ),
+            ) or (
+                isinstance(exc, aiohttp.ClientResponseError)
+                and exc.status in {408, 429, 500, 502, 503, 504}
+            )
+            if not transient or attempt == 4:
+                exc.add_note(f'DEM chunk (latitude, longitude) {chunk}, attempt {attempt}')
+                raise
+            delay = 2 ** (attempt - 1)
+            logging.getLogger(__name__).warning(
+                'DEM chunk %s: %s on attempt %d/4, retrying in %d s',
+                chunk,
+                type(exc).__name__,
+                attempt,
+                delay,
+            )
+            sleep(delay)
+            attempt += 1
+
+
+def _neighbors(index: int, size: int) -> range:
+    return range(max(0, index - 1), min(size, index + 2))
+
+
 def prepare_station_terrain(
     observations: pd.DataFrame,
     dem_store: Store,
@@ -239,26 +282,38 @@ def prepare_station_terrain(
         chunk_y, chunk_x = field.encoding.get('chunks', (1200, 1200))
         ys = _chunk_slices(field, 'latitude', chunk_y)
         xs = _chunk_slices(field, 'longitude', chunk_x)
-        groups: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
-        for index, (lat, lon) in enumerate(positions.itertuples(index=False, name=None)):
-            row, col = point_indices(lats, lons, latitude=lat, longitude=lon)
-            iy = int(np.searchsorted([s.stop for s in ys], row, side='right'))
-            ix = int(np.searchsorted([s.stop for s in xs], col, side='right'))
-            groups.setdefault((iy, ix), []).append((index, row, col))
-        for (chunk_row, chunk_col), stations in groups.items():
-            start_y, start_x = max(0, ys[chunk_row].start - 1), max(0, xs[chunk_col].start - 1)
-            stop_y = min(len(lats), ys[chunk_row].stop + 1)
-            stop_x = min(len(lons), xs[chunk_col].stop + 1)
-            heights = np.nan_to_num(
-                field.isel(
-                    latitude=slice(start_y, stop_y), longitude=slice(start_x, stop_x)
-                ).to_numpy(),
-                nan=0,
-            )
-            we, sn = _slopes(heights, lats[start_y:stop_y], lons[start_x:stop_x])
-            for index, row, col in stations:
-                pos = (row - start_y, col - start_x)
-                values[index] = heights[pos], we[pos], sn[pos]
+        y_stops = [s.stop for s in ys]
+        x_stops = [s.stop for s in xs]
+        centers = [
+            point_indices(lats, lons, latitude=lat, longitude=lon)
+            for lat, lon in positions.itertuples(index=False, name=None)
+        ]
+        groups: dict[tuple[int, int], set[tuple[int, int]]] = {}
+        for row, col in centers:
+            cells = {(r, col) for r in _neighbors(row, len(lats))}
+            cells.update((row, c) for c in _neighbors(col, len(lons)))
+            for r, c in cells:
+                chunk = bisect_right(y_stops, r), bisect_right(x_stops, c)
+                groups.setdefault(chunk, set()).add((r, c))
+
+        heights = {}
+        for (iy, ix), cells in groups.items():
+            rows, cols = ys[iy], xs[ix]
+            block = _read_station_chunk(field, rows, cols, (iy, ix))
+            samples = np.nan_to_num([block[r - rows.start, c - cols.start] for r, c in cells])
+            heights.update(zip(cells, samples, strict=True))
+            del block
+
+        north = np.deg2rad(lats) * 6_371_000
+        east = np.deg2rad(lons) * 6_371_000
+        for index, (row, col) in enumerate(centers):
+            # Keep one-sided differences at the DEM edges and unequal grid spacing.
+            rr, cc = _neighbors(row, len(lats)), _neighbors(col, len(lons))
+            vertical = np.array([heights[r, col] for r in rr], dtype=np.float64)
+            horizontal = np.array([heights[row, c] for c in cc], dtype=np.float64)
+            sn = np.gradient(vertical, north[rr])[row - rr.start]
+            we = np.gradient(horizontal, east[cc])[col - cc.start]
+            values[index] = heights[row, col], we / np.cos(np.deg2rad(lats[row])), sn
     columns = ['elevation', 'slope_we', 'slope_sn']
     positions[columns] = values
     # Join by unique coordinates without changing observation order or index.
