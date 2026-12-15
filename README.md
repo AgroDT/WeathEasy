@@ -477,25 +477,34 @@ atomic multi-object transaction on S3.
 ## Terrain for bias correction
 
 The correction workflow reads a native-resolution source elevation Zarr directly,
-without building a common intermediate DEM. By default this is
-`s3://datasets/copernicus-dem-90m.zarr` on the endpoint `https://s3.esoil.ru`.
-Configure the endpoint with the existing S3 settings (`AWS_ENDPOINT_URL_S3`).
+without building a common intermediate DEM. Both preparation commands require
+an explicit `--dem-source`.
 The source options shared by both preparation commands are:
 
 | Option | Default |
 | --- | --- |
-| `--dem-source` | `s3://datasets/copernicus-dem-90m.zarr` |
+| `--dem-source` | Required |
 | `--dem-elevation` | `elevation` |
 | `--dem-x` | `x` |
 | `--dem-y` | `y` |
 | `--dem-headers-file` | None; JSON file of HTTP request headers |
 
-Pass a local Zarr path, another S3 URI or an HTTP(S) Zarr URL and explicit variable/coordinate names
-for another source. Preparation supports EPSG:4326 sources with monotonic
+Pass a local Zarr path, an S3 URI or an HTTP(S) Zarr URL. Specify the variable and coordinate
+names if they differ from the defaults above. Preparation supports EPSG:4326 sources with monotonic
 coordinates in either direction; coordinate spacing comes from the dataset.
 CRS comes from dataset metadata. If CRS metadata is absent, the source is assumed
 to use EPSG:4326 (WGS84). Other declared coordinate reference systems are rejected;
 preparation does not reproject coordinates.
+
+You can use our public Copernicus DEM GLO-90 Zarr over HTTPS with either preparation
+command. The HTTPS source is available without S3 credentials.
+
+```sh
+weatheasy correction prepare-stations --stations ./stations.parquet \
+    --dem-source https://s3.esoil.ru/datasets/copernicus-dem-90m.zarr \
+    --output ./stations-terrain.parquet
+```
+
 For HTTP(S), `--dem-headers-file` reads a JSON object of string headers, for example
 `{"Authorization": "Bearer TOKEN"}` in `/run/secrets/dem-headers.json`. Supply
 only the file path on the command line. Basic authorization headers and custom
@@ -537,10 +546,12 @@ Prepare one terrain Zarr per corrected weather source, and station terrain
 features separately:
 
 ```sh
-weatheasy correction prepare-dem era5 --store ./era5.zarr --output ./era5-terrain.zarr
-weatheasy correction prepare-dem cfs2 --store ./cfs2.zarr --output ./cfs2-terrain.zarr
+weatheasy correction prepare-dem era5 --store ./era5.zarr \
+    --dem-source ./source-dem.zarr --output ./era5-terrain.zarr
+weatheasy correction prepare-dem cfs2 --store ./cfs2.zarr \
+    --dem-source ./source-dem.zarr --output ./cfs2-terrain.zarr
 weatheasy correction prepare-stations --stations ./stations.parquet \
-    --output ./stations-terrain.parquet
+    --dem-source ./source-dem.zarr --output ./stations-terrain.parquet
 weatheasy correction train era5 --store ./era5.zarr \
     --stations ./stations-terrain.parquet --artifacts ./models
 weatheasy correction apply era5 --store ./era5.zarr \

@@ -187,7 +187,7 @@ def _add_download(groups: _SubParsersAction[ArgumentParser]) -> None:
 def _dem_source(parser: ArgumentParser) -> None:
     parser.add_argument(
         '--dem-source',
-        default='s3://datasets/copernicus-dem-90m.zarr',
+        required=True,
         help=(
             'source elevation Zarr path, s3:// URI or HTTP(S) URL; '
             'requires EPSG:4326 (WGS84), assumed when CRS metadata is absent'
