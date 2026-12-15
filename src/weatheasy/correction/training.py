@@ -28,6 +28,7 @@ from .climatology import (
     build_climatology,
     write_manifest,
 )
+from .coastline import Coastline
 from .precip import (
     _SEASONAL_FEAT,
     HYBRID_RADIUS_KM,
@@ -43,6 +44,7 @@ from weatheasy.storage import StorageError, open_dataset, select_point
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
+    from pathlib import Path
 
     import zarr
     from numpy.typing import NDArray
@@ -351,6 +353,7 @@ def build_precip_artifacts(
     observations: pd.DataFrame,
     artifacts: FileStore,
     *,
+    coastline: Coastline,
     cv_folds: int = CV_FOLDS,
     dem_store: Store | None = None,
 ) -> None:
@@ -360,7 +363,7 @@ def build_precip_artifacts(
     climate = build_climatology(
         source, root, source.precip_var, source.precip_to_mm, wet_threshold=WET_THRESHOLD
     )
-    dataset = _precip_features(sampled, climate)
+    dataset = _precip_features(sampled, climate, coastline)
 
     clf, reg = _train_two_stage(dataset)
     fallback = dataset.copy()
@@ -369,14 +372,16 @@ def build_precip_artifacts(
     threshold = _tune_threshold(clf, dataset)
     fallback_threshold = _tune_threshold(fallback_clf, fallback)
 
-    lats, lons = source.grid(root)
+    lats, lons = climate.lats, climate.lons
     log_ratio = idw_seasonal(dataset, 'era5_seasonal_log_ratio', lats, lons)
     wet_bias = idw_seasonal(dataset, 'precip_wet_bias', lats, lons)
+    log_dist_coast = coastline.log_distances(lats[:, None], lons[None, :])
     train_coords = dataset[['lat', 'lon']].drop_duplicates().to_numpy().astype(np.float32)
 
     out = artifacts.child(source.name, 'precip')
     out.fs.makedirs(out.root, exist_ok=True)
     climate.metadata['training_id'] = uuid.uuid4().hex
+    climate.metadata['coastline_sha256'] = coastline.sha256
     climate.save(out)
     with out.open('clf.joblib', 'wb') as stream:
         joblib.dump(clf, stream)
@@ -388,6 +393,8 @@ def build_precip_artifacts(
         joblib.dump(fallback_reg, stream)
     with out.open('train_coords.npy', 'wb') as stream:
         np.save(stream, train_coords)
+    with out.open('log_dist_coast.npy', 'wb') as stream:
+        np.save(stream, log_dist_coast)
     with out.open('lats.npy', 'wb') as stream:
         np.save(stream, lats)
     with out.open('lons.npy', 'wb') as stream:
@@ -411,7 +418,9 @@ def build_precip_artifacts(
     )
 
 
-def _precip_features(sampled: pd.DataFrame, climate: Climatology) -> pd.DataFrame:
+def _precip_features(
+    sampled: pd.DataFrame, climate: Climatology, coastline: Coastline
+) -> pd.DataFrame:
     dataset = sampled.copy()
     dataset['era5_precip'] = np.maximum(dataset['reanalysis'].to_numpy(), 0.0).astype(np.float32)
     dataset['obs_precip'] = np.maximum(dataset['precipitation'].to_numpy(), 0.0).astype(np.float32)
@@ -442,9 +451,8 @@ def _precip_features(sampled: pd.DataFrame, climate: Climatology) -> pd.DataFram
     dataset['_wet_diff'] = (dataset['era5_wet'] - dataset['obs_wet']).astype(np.float32)
     wet_bias = dataset.groupby(grp)['_wet_diff'].transform('mean')
     dataset['precip_wet_bias'] = wet_bias.fillna(0).astype(np.float32)
-    dataset['log_dist_coast'] = np.log1p(
-        features.dist_to_coast(dataset['lat'].to_numpy(), dataset['lon'].to_numpy()),
-    ).astype(np.float32)
+    sites, site_indices = np.unique(dataset[['lat', 'lon']].to_numpy(), axis=0, return_inverse=True)
+    dataset['log_dist_coast'] = coastline.log_distances(sites[:, 0], sites[:, 1])[site_indices]
     return dataset.drop(columns=['_log_ratio', '_wet_diff'])
 
 
@@ -486,6 +494,7 @@ def build_artifacts(
     artifacts: FileStore,
     *,
     only: str | None = None,
+    coastline: Path | None = None,
     cv_folds: int = CV_FOLDS,
     dem_store: Store | None = None,
 ) -> None:
@@ -495,13 +504,25 @@ def build_artifacts(
     combined ``quality_report.md`` at the artifact root. ``cv_folds=0`` skips the
     cross-validated scores, which retrain the models once per fold.
     """
+    coast = None
+    if only in (None, 'precip'):
+        if coastline is None:
+            msg = 'Precipitation training requires --coastline PATH'
+            raise ValueError(msg)
+        coast = Coastline.load(coastline)
     if only in (None, 'temp'):
         build_temp_artifacts(
             source, root, observations, artifacts, cv_folds=cv_folds, dem_store=dem_store
         )
-    if only in (None, 'precip'):
+    if coast is not None:
         build_precip_artifacts(
-            source, root, observations, artifacts, cv_folds=cv_folds, dem_store=dem_store
+            source,
+            root,
+            observations,
+            artifacts,
+            coastline=coast,
+            cv_folds=cv_folds,
+            dem_store=dem_store,
         )
 
 

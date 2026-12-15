@@ -469,9 +469,21 @@ def test_correction_cli_preserves_s3_uri_and_reuses_filesystem(  # noqa: PLR0915
 
     monkeypatch.setattr(FileStore, 'open', open_station_file)
 
-    def build_artifacts(source, root, stations, artifacts, *, only, cv_folds, dem_store):  # noqa: ANN001, ARG001
+    def build_artifacts(
+        _source: object,
+        root: object,
+        stations: pd.DataFrame,
+        artifacts: FileStore,
+        *,
+        only: str | None,
+        coastline: Path | None,
+        cv_folds: int,
+        dem_store: object,
+    ):
+        assert only is None
         assert cv_folds == 5
         assert dem_store is None
+        assert str(coastline) == 'coastline.geojson'
         assert stations.to_dict('records') == [
             {
                 'station_id': 1,
@@ -505,7 +517,9 @@ def test_correction_cli_preserves_s3_uri_and_reuses_filesystem(  # noqa: PLR0915
     if action == 'apply':
         arguments.extend(['--dem', 's3://terrain/copdem.zarr'])
     if action == 'train':
-        arguments.extend(['--stations', 's3://observations/stations.parquet'])
+        arguments.extend(
+            ['--stations', 's3://observations/stations.parquet', '--coastline', 'coastline.geojson']
+        )
     cli.main(arguments)
     assert len(received) == 1
     root, terrain, artifacts = received[0]

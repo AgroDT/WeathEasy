@@ -553,7 +553,8 @@ weatheasy correction prepare-dem cfs2 --store ./cfs2.zarr \
 weatheasy correction prepare-stations --stations ./stations.parquet \
     --dem-source ./source-dem.zarr --output ./stations-terrain.parquet
 weatheasy correction train era5 --store ./era5.zarr \
-    --stations ./stations-terrain.parquet --artifacts ./models
+    --stations ./stations-terrain.parquet --coastline ./coastline.geojson \
+    --artifacts ./models
 weatheasy correction apply era5 --store ./era5.zarr \
     --dem ./era5-terrain.zarr --artifacts ./models
 ```
@@ -571,7 +572,8 @@ weatheasy correction prepare-dem cfs2 --store ./cfs2.zarr --bbox 82 19 41 -160 \
     --dem-source https://s3.esoil.ru/datasets/copernicus-dem-90m.zarr \
     --output ./cfs2-terrain.zarr
 weatheasy correction train cfs2 --store ./cfs2.zarr --bbox 82 19 41 -160 \
-    --stations ./stations-terrain.parquet --artifacts ./models
+    --stations ./stations-terrain.parquet --coastline ./coastline.geojson \
+    --artifacts ./models
 weatheasy correction apply cfs2 --store ./cfs2.zarr \
     --dem ./cfs2-terrain.zarr --artifacts ./models
 ```
@@ -579,6 +581,17 @@ weatheasy correction apply cfs2 --store ./cfs2.zarr \
 The source DEM must cover all selected weather cells. The public Copernicus DEM
 example spans approximately 85°S to 84°N, so a global CFSv2 grid needs a DEM
 that also covers the poles.
+
+Precipitation training requires a local `--coastline` file, including when
+`correction train` trains both models. Supply an RFC 7946 GeoJSON FeatureCollection
+with `LineString` or `MultiLineString` features in WGS 84 longitude and latitude.
+Include only the shorelines you want to use, including any selected inland
+seas. Training calculates distance at the station locations and saves the
+distance feature on the model grid with the coastline file's SHA-256 digest.
+Application uses the saved feature. Retrain existing precipitation models with
+`--only precip --coastline ./coastline.geojson` if the grid and reanalysis snapshot
+still match the temperature model. If the archive has grown, train both models
+on the current snapshot. Temperature-only training works without a coastline file.
 
 Weather preparation averages elevation over each correction cell using spherical
 area weights and computes slopes on that surface. Global longitude sources wrap

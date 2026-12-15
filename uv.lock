@@ -2340,6 +2340,7 @@ correction = [
     { name = "pandas" },
     { name = "pyarrow" },
     { name = "scikit-learn" },
+    { name = "scipy" },
     { name = "xgboost-cpu" },
 ]
 emdna = [
@@ -2397,6 +2398,7 @@ requires-dist = [
     { name = "rioxarray", specifier = ">=0.19,<0.24" },
     { name = "s3fs", marker = "extra == 's3'", specifier = "~=2026.9" },
     { name = "scikit-learn", marker = "extra == 'correction'", specifier = ">=1.5,<2" },
+    { name = "scipy", marker = "extra == 'correction'", specifier = ">=1.14,<2" },
     { name = "scipy", marker = "extra == 'emdna'", specifier = ">=1.14,<2" },
     { name = "uvicorn", marker = "extra == 'web'", specifier = ">=0.54" },
     { name = "uvloop", marker = "platform_python_implementation != 'PyPy' and sys_platform != 'cygwin' and sys_platform != 'win32' and extra == 'web'", specifier = ">=0.22.1" },

@@ -23,6 +23,7 @@ def run(args: Namespace) -> None:
         stations,
         artifacts,
         only=args.only,
+        coastline=args.coastline,
         cv_folds=args.cv_folds,
         dem_store=storage.store(args.dem) if args.dem else None,
     )

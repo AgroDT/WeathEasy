@@ -304,6 +304,11 @@ def _add_correction(groups: _SubParsersAction[ArgumentParser]) -> None:
             _correction_bbox(sub)
             sub.add_argument('--dem', help='prepared terrain Zarr for forecast quality report')
             sub.add_argument(
+                '--coastline',
+                type=Path,
+                help='local WGS 84 coastline GeoJSON, required for precipitation training',
+            )
+            sub.add_argument(
                 '--stations',
                 required=True,
                 help='station Parquet with prepared terrain features, local path or s3:// URI',

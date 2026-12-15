@@ -18,6 +18,7 @@ from zarr.storage import MemoryStore
 
 from weatheasy.correction import Source, apply, features, quality, training
 from weatheasy.correction.climatology import Climatology, build_climatology
+from weatheasy.correction.coastline import Coastline
 from weatheasy.correction.precip import WET_FEAT, PrecipCorrector
 from weatheasy.correction.sources import CFS2, CFS2_FORECAST, ERA5
 from weatheasy.correction.temperature import FEATURE_COLS, TemperatureCorrector
@@ -25,6 +26,29 @@ from weatheasy.file_storage import FileStore, get_file_store
 from weatheasy.query import Coords, get_cfs2_data, get_era5_data
 from weatheasy.storage import get_store, open_dataset, prepare_dataset, write_batch
 from weatheasy.util import get_storage
+
+
+def _write_coastline(path: Path, coordinates: list[list[float]]) -> Path:
+    path.write_text(
+        json.dumps(
+            {
+                'type': 'FeatureCollection',
+                'features': [
+                    {
+                        'type': 'Feature',
+                        'properties': {},
+                        'geometry': {'type': 'LineString', 'coordinates': coordinates},
+                    }
+                ],
+            }
+        )
+    )
+    return path
+
+
+@pytest.fixture
+def coastline_path(tmp_path: Path) -> Path:
+    return _write_coastline(tmp_path / 'coastline.geojson', [[37, 54], [37, 57]])
 
 
 @pytest.fixture(name='stubbed_models')
@@ -94,7 +118,11 @@ def create_cell_terrain(cell_observations: tuple, tmp_path: Path):
 
 @pytest.fixture(name='recording_corrector', params=['temperature', 'precipitation'])
 def create_recording_corrector(
-    request: pytest.FixtureRequest, cell_observations: tuple, cell_terrain: Store, tmp_path: Path
+    request: pytest.FixtureRequest,
+    cell_observations: tuple,
+    cell_terrain: Store,
+    tmp_path: Path,
+    coastline_path: Path,
 ):
     source, root, station, _ = cell_observations
     if request.param == 'temperature':
@@ -114,6 +142,10 @@ def create_recording_corrector(
         corrector.reg = corrector.fallback_reg = Constant(np.log1p(8))
         corrector.climatology = build_climatology(
             source, root, 'PRATE', source.precip_to_mm, wet_threshold=1.0
+        )
+        lats, lons = corrector.climatology.lats, corrector.climatology.lons
+        corrector.log_dist_coast = Coastline.load(coastline_path).log_distances(
+            lats[:, None], lons[None, :]
         )
         corrector.train_coords = station[['lat', 'lon']].to_numpy()
         corrector.seasonal = {
@@ -400,6 +432,7 @@ def test_missing_precipitation_stays_missing(tmp_path: Path, monkeypatch: pytest
     corrector.reg = corrector.fallback_reg = Constant(np.log1p(8))
     corrector.train_coords = np.array([[55.5, 37.5]], np.float32)
     corrector.grid_lats, corrector.grid_lons = lats, lons
+    corrector.log_dist_coast = np.zeros((len(lats), len(lons)), np.float32)
     corrector.climatology = build_climatology(
         ERA5, root, ERA5.precip_var, ERA5.precip_to_mm, wet_threshold=1.0
     )
@@ -472,11 +505,17 @@ def test_training_temperature_anomaly(
     ('column', 'expected'), [('era5_precip_anom', 4.0), ('era5_wet_fraction', 0.5)]
 )
 def test_training_precipitation_features(
-    cell_observations: tuple, precipitation_climatology: Climatology, column: str, expected: float
+    cell_observations: tuple,
+    precipitation_climatology: Climatology,
+    column: str,
+    expected: float,
+    coastline_path: Path,
 ):
     source, root, station, _ = cell_observations
     sampled = training.sample_reanalysis(source, root, station, 'PRATE', source.precip_to_mm)
-    rows = training._precip_features(sampled, precipitation_climatology)
+    rows = training._precip_features(
+        sampled, precipitation_climatology, Coastline.load(coastline_path)
+    )
     assert rows[column].iloc[0] == pytest.approx(expected)
 
 
@@ -500,10 +539,13 @@ def test_temperature_application_matches_training_features(
     )
 
 
-@pytest.mark.parametrize('column', ['era5_precip_anom', 'era5_wet_fraction'])
+@pytest.mark.parametrize('column', ['era5_precip_anom', 'era5_wet_fraction', 'log_dist_coast'])
 @pytest.mark.parametrize('recording_corrector', ['precipitation'], indirect=True)
 def test_precipitation_application_matches_training_features(
-    cell_observations: tuple, recording_corrector: PrecipCorrector, column: str
+    cell_observations: tuple,
+    recording_corrector: PrecipCorrector,
+    column: str,
+    coastline_path: Path,
 ):
     source, root, station, _ = cell_observations
     corrector = recording_corrector
@@ -511,6 +553,7 @@ def test_precipitation_application_matches_training_features(
     rows = training._precip_features(
         training.sample_reanalysis(source, root, station, 'PRATE', source.precip_to_mm),
         corrector.climatology,
+        Coastline.load(coastline_path),
     )
     corrector.correct(root, date(2020, 1, 2))
     captured = corrector.clf.captured
@@ -629,7 +672,9 @@ def test_longitude_scale_changes_hybrid_distance_and_idw_weights():
     assert seasonal[1][0, 0] == pytest.approx(10 / 2.25)  # 1:1:1/4 inverse-square weights
 
 
-def test_separate_training_and_apply_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_separate_training_and_apply_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, coastline_path: Path
+):
     from weatheasy._cli import main
 
     root, first = raw_store(tmp_path)
@@ -662,7 +707,17 @@ def test_separate_training_and_apply_commands(tmp_path: Path, monkeypatch: pytes
         '--artifacts',
         str(tmp_path / 'artifacts'),
     ]
-    main(['correction', 'train', *common, '--stations', str(stations)])
+    main(
+        [
+            'correction',
+            'train',
+            *common,
+            '--stations',
+            str(stations),
+            '--coastline',
+            str(coastline_path),
+        ]
+    )
     main(['correction', 'apply', *common, '--dem', str(dem_path), '--end', first.isoformat()])
     old_id = root[ERA5.correction_path].attrs['correction_artifact_id']
     with open_dataset(root.store, ERA5.corrected_path(root)) as ds:
@@ -709,7 +764,10 @@ def test_old_artifacts_are_rejected_before_correction_is_deleted(tmp_path: Path)
 
 
 def test_filesystem_model_training_application_and_resume(
-    artifact_directory: FileStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    artifact_directory: FileStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    coastline_path: Path,
 ):
     root, first = raw_store(tmp_path)
     terrain = dem_store(tmp_path / 'dem.zarr', *ERA5.grid(root))
@@ -731,10 +789,17 @@ def test_filesystem_model_training_application_and_resume(
     monkeypatch.setitem(training._XGB_PARAMS, 'n_estimators', 8)
     stations[['elevation', 'slope_we', 'slope_sn']] = [150.0, 0.01, 0.02]
     original = stations.copy(deep=True)
-    training.build_artifacts(ERA5, root, stations, artifact_directory)
+    training.build_artifacts(ERA5, root, stations, artifact_directory, coastline=coastline_path)
     pd.testing.assert_frame_equal(stations, original)
+    coastline_sha256 = hashlib.sha256(coastline_path.read_bytes()).hexdigest()
+    coastline_path.unlink()
     # A fresh reader has no handles or in-memory model state from training.
     fresh = FileStore(artifact_directory.fs, artifact_directory.root)
+    precip = PrecipCorrector(ERA5, fresh, None).load_artifacts()
+    np.testing.assert_allclose(np.expm1(precip.log_dist_coast[:, 0]), 0, atol=0.5)
+    assert (np.expm1(precip.log_dist_coast[:, -1]) > 50).all()
+    assert precip.climatology is not None
+    assert precip.climatology.metadata['coastline_sha256'] == coastline_sha256
     assert apply.correct_store(ERA5, root, fresh, terrain, end=first) == 1
     assert apply.correct_store(ERA5, root, fresh, terrain) == 1
     assert apply.correct_store(ERA5, root, fresh, terrain) == 0
@@ -743,6 +808,7 @@ def test_filesystem_model_training_application_and_resume(
         assert ds.sizes['time'] == 2
         assert np.isfinite(ds.TMP_corr[0, 0, 0])
         assert float(ds.TMP_corr[0, 0, 0]) < 10
+        assert np.isfinite(ds.PRATE_corr[0, 0, 0])
         assert np.isnan(ds.PRATE_corr[0, 1, 1])
     with fresh.child(ERA5.name, 'temp').open('model.joblib', 'wb') as stream:
         stream.write(b'interrupted retraining')
@@ -1036,7 +1102,7 @@ def test_global_forecast_interpolation_wraps_longitudes_and_reaches_poles():
 
 
 def test_cfs2_cli_applies_antimeridian_region_from_trained_models(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, coastline_path: Path
 ):
     from weatheasy._cli import main
 
@@ -1105,10 +1171,13 @@ def test_cfs2_cli_applies_antimeridian_region_from_trained_models(
             str(artifacts),
             '--cv-folds',
             '0',
+            '--coastline',
+            str(coastline_path),
             *bbox,
         ],
         configure_logging=False,
     )
+    coastline_path.unlink()
     main(
         [
             'correction',
@@ -1184,12 +1253,14 @@ def station_frame(first: date, days: int = 2, stations: int = 6) -> pd.DataFrame
 
 
 def test_training_writes_cross_validated_quality_report(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, coastline_path: Path
 ):
     root, first = raw_store(tmp_path)
     artifacts = get_file_store(tmp_path / 'artifacts')
     monkeypatch.setitem(training._XGB_PARAMS, 'n_estimators', 8)
-    training.build_artifacts(ERA5, root, station_frame(first), artifacts, cv_folds=3)
+    training.build_artifacts(
+        ERA5, root, station_frame(first), artifacts, coastline=coastline_path, cv_folds=3
+    )
     report = json.loads((tmp_path / 'artifacts' / 'era5' / quality.REPORT_JSON).read_text())
     assert report['source'] == 'era5'
     temp = report['temp']
@@ -1213,6 +1284,14 @@ def test_training_writes_cross_validated_quality_report(
     report = json.loads((tmp_path / 'artifacts' / 'era5' / quality.REPORT_JSON).read_text())
     assert 'skipped' in report['temp']
     assert report['precip']['folds'] == 3
+
+
+def test_training_requires_coastline_before_writing_models(tmp_path: Path):
+    root, first = raw_store(tmp_path)
+    path = tmp_path / 'artifacts'
+    with pytest.raises(ValueError, match='requires --coastline'):
+        training.build_artifacts(ERA5, root, station_frame(first), get_file_store(path))
+    assert not path.exists()
 
 
 def test_held_out_station_gets_interpolated_seasonal_features():

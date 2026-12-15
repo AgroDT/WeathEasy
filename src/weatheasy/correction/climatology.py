@@ -29,6 +29,7 @@ PRECIP_FILES = (
     'fallback_clf.joblib',
     'fallback_reg.joblib',
     'train_coords.npy',
+    'log_dist_coast.npy',
     'lats.npy',
     'lons.npy',
     'seasonal.npz',

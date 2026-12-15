@@ -73,12 +73,15 @@ class PrecipCorrector:
         self.threshold = 0.5
         self.fallback_threshold = 0.5
         self.seasonal: dict[str, dict[int, NDArray[np.float32]]] | None = None
+        self.log_dist_coast: NDArray[np.float32]
         self.train_coords: NDArray[np.float32] | None = None
         self.grid_lats: NDArray[np.float32] | None = None
         self.grid_lons: NDArray[np.float32] | None = None
 
     def load_artifacts(self) -> PrecipCorrector:
         verify_manifest(self.dir, PRECIP_FILES)
+        with self.dir.open('log_dist_coast.npy') as stream:
+            self.log_dist_coast = np.load(stream, allow_pickle=False)
         self.climatology = Climatology.load(self.dir, self.source.model, self.source.precip_var)
         with self.dir.open('clf.joblib') as stream:
             self.clf = joblib.load(stream)
@@ -152,7 +155,6 @@ class PrecipCorrector:
             msg = 'Prepared terrain has not been loaded'
             raise RuntimeError(msg)
         elev, slope_we, slope_sn = features.flat_dem(self.terrain)
-        coast = np.log1p(features.dist_to_coast(flat_lats, flat_lons)).astype(np.float32)
         monthly_mean = self.climatology.mean[day.month - 1]
         wet_fraction = self.climatology.require_wet_fraction()[day.month - 1]
         anomaly = (era5_day - monthly_mean).astype(np.float32)
@@ -187,7 +189,7 @@ class PrecipCorrector:
             elev,
             slope_we,
             slope_sn,
-            coast,
+            self.log_dist_coast.ravel(),
             day,
             era5_day.ravel(),
             anomaly.ravel(),
