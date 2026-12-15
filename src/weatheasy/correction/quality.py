@@ -141,18 +141,15 @@ def forecast_consistency(
     model = forecast.model
     if variable == 'temp':
         var = model.temp_var
-        corrector: Any = TemperatureCorrector(
-            forecast, artifacts, features.load_dem(dem_store)
-        ).load_artifacts()
+        corrector: Any = TemperatureCorrector(forecast, artifacts, None).load_artifacts()
         scale = 1.0
     else:
         var = model.precip_var
-        corrector = PrecipCorrector(
-            forecast, artifacts, features.load_dem(dem_store)
-        ).load_artifacts()
+        corrector = PrecipCorrector(forecast, artifacts, None).load_artifacts()
         scale = model.precip_to_mm
     climate = corrector.climatology
     lats, lons = (climate.lats, climate.lons) if climate is not None else model.grid(root)
+    corrector.terrain = features.load_dem(dem_store, grid=(lats, lons))
 
     def corrected_means(
         source: Source, indices: NDArray[np.intp]

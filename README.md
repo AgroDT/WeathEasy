@@ -558,6 +558,28 @@ weatheasy correction apply era5 --store ./era5.zarr \
     --dem ./era5-terrain.zarr --artifacts ./models
 ```
 
+For CFSv2, pass the same `--bbox NORTH WEST SOUTH EAST` to
+`correction prepare-dem` and `correction train` to select the correction region
+in WGS84 degrees. A west bound greater than the east bound selects an interval
+across the antimeridian. When omitted, the region covers the full prepared
+reanalysis grid. Reanalysis and forecast correction use the grid saved in
+the models, which must match the prepared terrain. Changing the region requires
+preparing new terrain and retraining both models on the new grid.
+
+```sh
+weatheasy correction prepare-dem cfs2 --store ./cfs2.zarr --bbox 82 19 41 -160 \
+    --dem-source https://s3.esoil.ru/datasets/copernicus-dem-90m.zarr \
+    --output ./cfs2-terrain.zarr
+weatheasy correction train cfs2 --store ./cfs2.zarr --bbox 82 19 41 -160 \
+    --stations ./stations-terrain.parquet --artifacts ./models
+weatheasy correction apply cfs2 --store ./cfs2.zarr \
+    --dem ./cfs2-terrain.zarr --artifacts ./models
+```
+
+The source DEM must cover all selected weather cells. The public Copernicus DEM
+example spans approximately 85°S to 84°N, so a global CFSv2 grid needs a DEM
+that also covers the poles.
+
 Weather preparation averages elevation over each correction cell using spherical
 area weights and computes slopes on that surface. Global longitude sources wrap
 cells across the antimeridian. Native nodata values contribute zero elevation,

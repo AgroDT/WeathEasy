@@ -6,7 +6,6 @@ import hashlib
 import logging
 from contextlib import contextmanager
 from datetime import date
-from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
@@ -17,9 +16,10 @@ from xarray.coding.times import decode_cf_datetime
 
 from . import features
 from .precip import PrecipCorrector
-from .sources import CFS2_FORECAST
+from .sources import CFS2_FORECAST, grid_indices, require_grid_indices
 from .temperature import TemperatureCorrector
 from weatheasy import const
+from weatheasy.raw_cache import default_work_dir
 from weatheasy.storage import (
     delete_group,
     group_attrs,
@@ -50,7 +50,6 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 _FIELDS = {'TMP_corr', 'PRATE_corr'}
 _FORECAST_BLOCK = 32  # days per forecast write; half of the forecast time chunk
-_REGRID_MARGIN = 2.0  # degrees around the crop, wider than one T126 cell
 
 
 def correct_store(  # noqa: C901, PLR0912, PLR0915
@@ -72,6 +71,8 @@ def correct_store(  # noqa: C901, PLR0912, PLR0915
             date.fromisoformat(str(value)) for value in raw.time.to_numpy().astype('datetime64[D]')
         ]
         crs = raw.rio.crs
+        raw_lats = raw.latitude.to_numpy().astype(np.float32)
+        raw_lons = raw.longitude.to_numpy().astype(np.float32)
     raw_first, raw_last = raw_dates[0], raw_dates[-1]
     if begin is not None and end is not None and begin > end:
         msg = 'Correction begin must not follow end'
@@ -83,17 +84,23 @@ def correct_store(  # noqa: C901, PLR0912, PLR0915
         msg = f'Correction begins before the first committed {source.name} day {raw_first}'
         raise ValueError(msg)
 
-    lats, lons = source.grid(root)
-    temp, precip, artifact_id = load_correctors(source, artifacts, lats, lons)
+    expected_grid = (None, None) if source.name == 'cfs2' else (raw_lats, raw_lons)
+    temp, precip, artifact_id = load_correctors(source, artifacts, *expected_grid)
+    if source.name == 'cfs2':
+        lats, lons = model_grid(source, root, temp)
+        raw_rows, raw_cols = require_grid_indices(raw_lats, raw_lons, lats, lons)
+    else:
+        lats, lons = raw_lats, raw_lons
+        raw_rows, raw_cols = np.arange(len(lats)), np.arange(len(lons))
     path = source.corrected_path(root)
     _invalidate_changed_tail(root, source)
-    if _requires_rebuild(root, source.correction_path, lats, lons, artifact_id):
+    rebuild = _requires_rebuild(root, source.correction_path, lats, lons, artifact_id)
+    if rebuild:
         _LOG.warning(
             '%s correction grid is incompatible; rebuilding from %s',
             source.name,
             raw_first,
         )
-        delete_group(root.store, path)
         frontier = None
         begin = raw_first  # Old progress no longer applies to the recreated arrays.
     else:
@@ -113,29 +120,32 @@ def correct_store(  # noqa: C901, PLR0912, PLR0915
     if not pending:
         return 0
 
-    terrain = features.load_dem(dem_store)
+    terrain = features.load_dem(dem_store, grid=(lats, lons))
     temp.terrain = terrain
     precip.terrain = terrain
 
     if crs is None:
         msg = f'{source.name} prepared data have no CRS'
         raise ValueError(msg)
+
+    work_dir = default_work_dir()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    if rebuild:
+        delete_group(root.store, path)
+
     with open_dataset(root.store, source.path(root)) as raw:
-        view = source._crop(raw)  # noqa: SLF001
         source_group = root.get_group(source.group_path)
         chunk_size = source_group.get_array(source.temp_var).chunks[0]
-        lat_offset = int(np.searchsorted(raw.latitude.to_numpy(), view.latitude.to_numpy()[0]))
-        lon_offset = int(np.searchsorted(raw.longitude.to_numpy(), view.longitude.to_numpy()[0]))
         indices = np.flatnonzero(
             np.isin(
-                view.time.to_numpy().astype('datetime64[D]'),
+                raw.time.to_numpy().astype('datetime64[D]'),
                 np.array(pending, dtype='datetime64[D]'),
             )
         )
         for chunk_index in np.unique(indices // chunk_size):
             selected = indices[indices // chunk_size == chunk_index]
-            with TemporaryDirectory(prefix='weatheasy-correction-') as directory:
-                block = view[[source.temp_var, source.precip_var]].isel(time=selected)
+            with TemporaryDirectory(prefix='weatheasy-correction-', dir=work_dir) as directory:
+                block = raw[[source.temp_var, source.precip_var]].isel(time=selected)
                 shape = (len(selected), len(lats), len(lons))
                 inputs = {}
                 outputs = {}
@@ -144,22 +154,14 @@ def correct_store(  # noqa: C901, PLR0912, PLR0915
                         Path(directory) / f'{var}.raw', mode='w+', dtype=np.float32, shape=shape
                     )
                     _, lat_step, lon_step = source_group.get_array(var).chunks
-                    lat_edges = [
-                        0,
-                        *range(lat_step - lat_offset % lat_step, len(lats), lat_step),
-                        len(lats),
-                    ]
-                    lon_edges = [
-                        0,
-                        *range(lon_step - lon_offset % lon_step, len(lons), lon_step),
-                        len(lons),
-                    ]
-                    for lat_start, lat_stop in pairwise(lat_edges):
-                        for lon_start, lon_stop in pairwise(lon_edges):
-                            spatial = (slice(lat_start, lat_stop), slice(lon_start, lon_stop))
-                            inputs[var][(slice(None), *spatial)] = (
+                    lat_chunks, lon_chunks = raw_rows // lat_step, raw_cols // lon_step
+                    for lat_chunk in np.unique(lat_chunks):
+                        rows = np.flatnonzero(lat_chunks == lat_chunk)
+                        for lon_chunk in np.unique(lon_chunks):
+                            cols = np.flatnonzero(lon_chunks == lon_chunk)
+                            inputs[var][:, rows[:, None], cols] = (
                                 block[var]
-                                .isel(latitude=spatial[0], longitude=spatial[1])
+                                .isel(latitude=raw_rows[rows], longitude=raw_cols[cols])
                                 .to_numpy()
                             )
                 for var in ('TMP_corr', 'PRATE_corr'):
@@ -192,8 +194,8 @@ def load_correctors(
 ) -> tuple[TemperatureCorrector, PrecipCorrector, str]:
     """Load a consistent temperature/precipitation model pair and its combined id.
 
-    Without ``lats``/``lons`` the pair must share a grid, as for the forecast,
-    which is interpolated onto the models' own grid.
+    Without ``lats``/``lons`` the pair must share a grid, as for CFSv2 regional
+    reanalysis correction and forecasts interpolated onto the models' own grid.
     """
     temp = TemperatureCorrector(source, artifacts, None).load_artifacts()
     precip = PrecipCorrector(source, artifacts, None).load_artifacts()
@@ -240,27 +242,60 @@ def open_regridded(
     """Read time blocks of ``source`` on the model grid.
 
     CFS2 forecasts use the T126 Gaussian grid while the reanalysis models use the
-    regular 0.5 degree grid, so differing grids are linearly interpolated. A margin
-    around the crop keeps edge cells of the model grid inside the source grid.
+    regular 0.5 degree grid, so differing grids are linearly interpolated.
+    Global grids wrap at the longitude seam and use the outer Gaussian rows at the poles.
     """
     with open_dataset(root.store, source.path(root)) as raw:
-        view = source._crop(raw, margin=_REGRID_MARGIN)  # noqa: SLF001
-        same_grid = np.array_equal(view.latitude, lats) and np.array_equal(view.longitude, lons)
-        if not same_grid:
+        source_lats = raw.latitude.to_numpy()
+        source_lons = raw.longitude.to_numpy()
+        exact = grid_indices(source_lats, source_lons, lats, lons)
+        lon_step = 360 / len(source_lons)
+        cyclic = np.allclose(np.diff(source_lons), lon_step)
+        lon_origin = float(source_lons[0])
+        if cyclic:
+            target_lons = (lons.astype(np.float64) - lon_origin) % 360 + lon_origin
+        else:
+            centre = (lon_origin + source_lons[-1]) / 2
+            target_lons = (lons.astype(np.float64) - centre + 180) % 360 + centre - 180
+        south, north = source_lats[0], source_lats[-1]
+        # Gaussian centres stop short of the poles. The outside centres still
+        # represent the polar caps on a global grid.
+        covers_poles = (
+            cyclic
+            and south - (source_lats[1] - south) <= -90
+            and north + (north - source_lats[-2]) >= 90
+        )
+        target_lats = np.clip(lats, south, north) if covers_poles else lats
+        if exact is None:
             _LOG.info(
                 '%s: interpolating %dx%d source grid onto %dx%d model grid',
                 source.name,
-                view.sizes['latitude'],
-                view.sizes['longitude'],
+                len(source_lats),
+                len(source_lons),
                 len(lats),
                 len(lons),
             )
 
         def read(variables: Sequence[str], indices: NDArray[np.intp]) -> xr.Dataset:
-            block = view[list(variables)].isel(time=indices).load()
-            if not same_grid:
-                block = block.interp(latitude=lats, longitude=lons, method='linear')
-            return block.astype(np.float32)
+            block = raw[list(variables)].isel(time=indices)
+            if exact is not None:
+                rows, cols = exact
+                return (
+                    block.isel(latitude=rows, longitude=cols)
+                    .assign_coords(latitude=lats, longitude=lons)
+                    .load()
+                    .astype(np.float32)
+                )
+            block = block.load()
+            if cyclic:
+                wrap_column = block.isel(longitude=slice(0, 1)).assign_coords(
+                    longitude=[lon_origin + 360]
+                )
+                block = xr.concat(
+                    [block, wrap_column], dim='longitude', data_vars='minimal', coords='minimal'
+                )
+            result = block.interp(latitude=target_lats, longitude=target_lons, method='linear')
+            return result.assign_coords(latitude=lats, longitude=lons).astype(np.float32)
 
         yield read
 
@@ -299,7 +334,7 @@ def correct_forecast(
     if crs is None:
         msg = f'{source.name} prepared data have no CRS'
         raise ValueError(msg)
-    terrain = features.load_dem(dem_store)
+    terrain = features.load_dem(dem_store, grid=(lats, lons))
     temp.terrain = terrain
     precip.terrain = terrain
     delete_group(root.store, path)

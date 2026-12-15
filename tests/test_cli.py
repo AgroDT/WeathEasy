@@ -287,7 +287,7 @@ def test_prepare_dem_writes_selected_source_grid(tmp_path: Path, source: str):
     weather = tmp_path / 'weather.zarr'
     grids = {
         'daily': ([55.0, 55.5, 56.0], [37.0, 37.5, 38.0]),
-        'reanalysis/flx': ([40.0, 42.0, 44.0, 84.0], [18.0, 20.0, 22.0, 182.0]),
+        'reanalysis/flx': ([40.0, 42.0, 44.0, 46.0], list(range(-2, 24, 2))),
     }
     for group, (lats, lons) in grids.items():
         ds = xr.Dataset(
@@ -301,8 +301,8 @@ def test_prepare_dem_writes_selected_source_grid(tmp_path: Path, source: str):
             coords={'time': [np.datetime64('2020-01-01')], 'latitude': lats, 'longitude': lons},
         )
         write_batch(get_store(weather), group, prepare_dataset(ds, crs='EPSG:4326'))
-    native_lats = np.arange(39.75, 57.0, 0.25)
-    native_lons = np.arange(17.75, 39.0, 0.25)
+    native_lats = np.arange(38.75, 57.0, 0.25)
+    native_lons = np.arange(-3.25, 39.0, 0.25)
     heights = np.broadcast_to(
         100 + 8 * (native_lons - 19), (len(native_lats), len(native_lons))
     ).astype(np.float32)
@@ -335,8 +335,7 @@ def test_prepare_dem_writes_selected_source_grid(tmp_path: Path, source: str):
     if source == 'era5':
         expected_lats, expected_lons = [55.0, 55.5, 56.0], [37.0, 37.5, 38.0]
     else:
-        # CFS2 crops outside all four boundaries of its correction region.
-        expected_lats, expected_lons = [42.0, 44.0], [20.0, 22.0]
+        expected_lats, expected_lons = [40.0, 42.0, 44.0, 46.0], list(range(-2, 24, 2))
     expected_height = np.broadcast_to(
         100 + 8 * (np.asarray(expected_lons) - 19), (len(expected_lats), len(expected_lons))
     )

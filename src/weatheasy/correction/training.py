@@ -38,7 +38,7 @@ from .precip import (
 )
 from .sources import FORECASTS
 from .temperature import CORRECTION_THRESHOLD, FEATURE_COLS
-from weatheasy.storage import StorageError, select_point
+from weatheasy.storage import StorageError, open_dataset, select_point
 
 
 if TYPE_CHECKING:
@@ -111,77 +111,89 @@ def sample_reanalysis(
     Reads one day-slice per date and nearest-neighbour samples stations inside
     the grid's half-cell bounds. Dates absent from the store are skipped.
     """
-    lats, lons = source.grid(root)
-    coordinates = xr.Dataset(
-        coords={'latitude': lats.astype(np.float64), 'longitude': lons.astype(np.float64)},
-    )
-    station_keys = list(stations[['station_id', 'lat', 'lon']].itertuples(index=False, name=None))
-    counts = Counter(station_keys)
-    positions: dict[tuple, tuple[int, int]] = {}
-    skipped = 0
-    south = float(lats[0] - (lats[1] - lats[0]) / 2)
-    north = float(lats[-1] + (lats[-1] - lats[-2]) / 2)
-    west = float(lons[0] - (lons[1] - lons[0]) / 2)
-    east = float(lons[-1] + (lons[-1] - lons[-2]) / 2)
-    for key, count in counts.items():
-        station_id, latitude, longitude = key
-        try:
-            point = select_point(
-                coordinates,
-                latitude=float(latitude),
-                longitude=float(longitude),
-            )
-        except StorageError:
-            skipped += count
-            _LOG.warning(
-                '%s: station %s (lat=%s, lon=%s) outside prepared grid bounds '
-                'lat=[%.5f, %.5f], lon=[%.5f, %.5f]; skipping %d station-days',
-                source.name,
-                station_id,
-                latitude,
-                longitude,
-                south,
-                north,
-                west,
-                east,
-                count,
-            )
-            continue
-        positions[key] = (
-            int(np.searchsorted(lats, point.latitude.item())),
-            int(np.searchsorted(lons, point.longitude.item())),
+    with open_dataset(root.store, source.path(root)) as raw:
+        ds = source.subset(raw)
+        lats, lons = (
+            ds.latitude.to_numpy().astype(np.float32),
+            ds.longitude.to_numpy().astype(np.float32),
         )
-    _LOG.info(
-        '%s: station coverage: %d inside, %d outside; skipped %d station-days',
-        source.name,
-        len(positions),
-        len(counts) - len(positions),
-        skipped,
-    )
-    if not positions:
-        msg = f'No station-days inside the prepared {source.name} grid'
-        raise RuntimeError(msg)
-    stations = stations.loc[[key in positions for key in station_keys]]
-    chunks = []
-    for day, group in stations.groupby('date'):
-        if not isinstance(day, datetime):
-            msg = 'Station dates must be datetimes'
-            raise TypeError(msg)
-        try:
-            grid, _, _ = source.read_day(root, variable, day.date())
-        except IndexError:
-            continue
-        indices = [
-            positions[key]
-            for key in group[['station_id', 'lat', 'lon']].itertuples(index=False, name=None)
-        ]
-        li, lo = np.asarray(indices).T
-        out = group.copy()
-        out['reanalysis'] = (grid[li, lo] * scale).astype(np.float32)
-        out['_lat_index'] = li
-        out['_lon_index'] = lo
-        out = out[np.isfinite(out['reanalysis'])]
-        chunks.append(out)
+        coordinates = xr.Dataset(
+            coords={'latitude': lats.astype(np.float64), 'longitude': lons.astype(np.float64)},
+        )
+        station_keys = list(
+            stations[['station_id', 'lat', 'lon']].itertuples(index=False, name=None)
+        )
+        counts = Counter(station_keys)
+        positions: dict[tuple, tuple[int, int]] = {}
+        skipped = 0
+        south = float(lats[0] - (lats[1] - lats[0]) / 2)
+        north = float(lats[-1] + (lats[-1] - lats[-2]) / 2)
+        west = float(lons[0] - (lons[1] - lons[0]) / 2)
+        east = float(lons[-1] + (lons[-1] - lons[-2]) / 2)
+        for key, count in counts.items():
+            station_id, latitude, longitude = key
+            try:
+                point = select_point(
+                    coordinates,
+                    latitude=float(latitude),
+                    longitude=float(longitude),
+                )
+            except StorageError:
+                skipped += count
+                _LOG.warning(
+                    '%s: station %s (lat=%s, lon=%s) outside prepared grid bounds '
+                    'lat=[%.5f, %.5f], lon=[%.5f, %.5f]; skipping %d station-days',
+                    source.name,
+                    station_id,
+                    latitude,
+                    longitude,
+                    south,
+                    north,
+                    west,
+                    east,
+                    count,
+                )
+                continue
+            positions[key] = (
+                int(np.searchsorted(lats, point.latitude.item())),
+                int(np.searchsorted(lons, point.longitude.item())),
+            )
+        _LOG.info(
+            '%s: station coverage: %d inside, %d outside; skipped %d station-days',
+            source.name,
+            len(positions),
+            len(counts) - len(positions),
+            skipped,
+        )
+        if not positions:
+            msg = f'No station-days inside the prepared {source.name} grid'
+            raise RuntimeError(msg)
+        stations = stations.loc[[key in positions for key in station_keys]]
+        available_days = set(ds.time.to_numpy().astype('datetime64[D]'))
+        chunks = []
+        for day, group in stations.groupby('date'):
+            if not isinstance(day, datetime):
+                msg = 'Station dates must be datetimes'
+                raise TypeError(msg)
+            stamp = np.datetime64(day.date())
+            if stamp not in available_days:
+                continue
+            grid = ds[variable].sel(time=stamp).to_numpy().astype(np.float32)
+            indices = [
+                positions[key]
+                for key in group[['station_id', 'lat', 'lon']].itertuples(index=False, name=None)
+            ]
+            li, lo = np.asarray(indices).T
+            out = group.copy()
+            if source.name == 'cfs2':
+                out['lon'] = ((out['lon'].astype(np.float64) - west) % 360 + west).astype(
+                    np.float32
+                )
+            out['reanalysis'] = (grid[li, lo] * scale).astype(np.float32)
+            out['_lat_index'] = li
+            out['_lon_index'] = lo
+            out = out[np.isfinite(out['reanalysis'])]
+            chunks.append(out)
     if not chunks or not any(len(chunk) for chunk in chunks):
         msg = 'No station-days overlapped the reanalysis store'
         raise RuntimeError(msg)

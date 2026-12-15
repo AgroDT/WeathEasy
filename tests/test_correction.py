@@ -21,7 +21,6 @@ from weatheasy.correction.climatology import Climatology, build_climatology
 from weatheasy.correction.precip import WET_FEAT, PrecipCorrector
 from weatheasy.correction.sources import CFS2, CFS2_FORECAST, ERA5
 from weatheasy.correction.temperature import FEATURE_COLS, TemperatureCorrector
-from weatheasy.error import CoordsError
 from weatheasy.file_storage import FileStore, get_file_store
 from weatheasy.query import Coords, get_cfs2_data, get_era5_data
 from weatheasy.storage import get_store, open_dataset, prepare_dataset, write_batch
@@ -47,7 +46,7 @@ def init_stubbed_models(monkeypatch: pytest.MonkeyPatch):
         def correct_grid(self, _day, values, _lats, _lons):  # noqa: ANN001
             return {'corrected': values * self.source.precip_to_mm / 2}
 
-    monkeypatch.setattr(apply.features, 'load_dem', lambda _store: {})
+    monkeypatch.setattr(apply.features, 'load_dem', lambda _store, **_kwargs: {})
     monkeypatch.setattr(apply, 'TemperatureCorrector', FakeTemperature)
     monkeypatch.setattr(apply, 'PrecipCorrector', FakePrecipitation)
 
@@ -273,8 +272,8 @@ def heterogeneous_store(tmp_path: Path, source: Source):
         lats, lons = [55.0, 56.0], [37.0, 38.0]
         station_lat, station_lon = 55.0, 37.0
     else:
-        lats, lons = [40.0, 41.0, 42.0], [18.0, 19.0, 20.0]
-        station_lat, station_lon = 41.0, 19.0
+        lats, lons = [40.0, 41.0, 42.0], [-173.0, -172.0, -171.0]
+        station_lat, station_lon = 41.0, -172.0
     tmp = np.full((3, len(lats), len(lons)), 20.0, np.float32)
     precip = np.full_like(tmp, 8.0)
     li, lo = (0, 0) if source == ERA5 else (1, 1)
@@ -309,7 +308,7 @@ def heterogeneous_store(tmp_path: Path, source: Source):
             'slope_sn': [0.0],
         }
     )
-    return root, station, (0, 0)
+    return root, station, (li, lo)
 
 
 @pytest.mark.usefixtures('stubbed_models')
@@ -341,36 +340,20 @@ def test_correction_append_and_rebuild_resets_progress(
 
 
 @pytest.mark.usefixtures('stubbed_models')
-def test_cfs_cropped_correction_has_own_grid(tmp_path: Path):
+def test_cfs_correction_is_queryable_outside_former_region(tmp_path: Path):
     root, first = raw_store(tmp_path, CFS2)
     assert (
         apply.correct_store(CFS2, root, get_file_store(tmp_path), get_store(tmp_path / 'dem.zarr'))
         == 2
     )
-    inside = get_cfs2_data(
-        store=root.store,
-        begin=first,
-        end=first,
-        coords=Coords(55, 37),
-        variables=['TMP', 'TMP_corr', 'PRATE_corr'],
-    )
-    np.testing.assert_allclose(inside[:, 0], [10, 8, 5])
-    outside = get_cfs2_data(
+    result = get_cfs2_data(
         store=root.store,
         begin=first,
         end=first,
         coords=Coords(40, 18),
-        variables=['TMP'],
+        variables=['TMP', 'TMP_corr', 'PRATE_corr'],
     )
-    np.testing.assert_allclose(outside, [[10]])
-    with pytest.raises(CoordsError):
-        get_cfs2_data(
-            store=root.store,
-            begin=first,
-            end=first,
-            coords=Coords(40, 18),
-            variables=['TMP_corr'],
-        )
+    np.testing.assert_allclose(result[:, 0], [10, 8, 5])
 
 
 @pytest.mark.usefixtures('stubbed_models')
@@ -508,8 +491,12 @@ def test_temperature_application_matches_training_features(
         training.sample_reanalysis(source, root, station, 'TMP', 1.0), corrector.climatology
     )
     corrector.correct(root, date(2020, 1, 2))
-    assert corrector.model.captured[0, FEATURE_COLS.index('era5_anomaly')] == pytest.approx(
-        rows.era5_anomaly.iloc[0]
+    captured = corrector.model.captured
+    at_station = (captured[:, FEATURE_COLS.index('lat')] == station.lat.iloc[0]) & (
+        captured[:, FEATURE_COLS.index('lon')] == station.lon.iloc[0]
+    )
+    np.testing.assert_allclose(
+        captured[at_station, FEATURE_COLS.index('era5_anomaly')], [rows.era5_anomaly.iloc[0]]
     )
 
 
@@ -526,7 +513,11 @@ def test_precipitation_application_matches_training_features(
         corrector.climatology,
     )
     corrector.correct(root, date(2020, 1, 2))
-    assert corrector.clf.captured[0, WET_FEAT.index(column)] == pytest.approx(rows[column].iloc[0])
+    captured = corrector.clf.captured
+    at_station = (captured[:, WET_FEAT.index('lat')] == station.lat.iloc[0]) & (
+        captured[:, WET_FEAT.index('lon')] == station.lon.iloc[0]
+    )
+    np.testing.assert_allclose(captured[at_station, WET_FEAT.index(column)], [rows[column].iloc[0]])
 
 
 @pytest.mark.parametrize('cell_observations', [ERA5], indirect=True, ids=['era5'])
@@ -831,11 +822,11 @@ def test_failed_manifest_publication_keeps_previous_manifest(
 
 
 @pytest.mark.usefixtures('stubbed_models')
-def test_correction_reads_each_source_chunk_once_across_cropped_time_blocks(
+def test_correction_reads_each_source_chunk_once_across_time_blocks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     store = MemoryStore()
-    latitudes, longitudes = np.arange(40, 84), np.arange(18, 88)
+    latitudes, longitudes = np.arange(40, 84), np.arange(-6, 64)
     dates = np.arange(np.datetime64('2020-01-01'), np.datetime64('2020-05-10'))
     values = (
         np.arange(130)[:, None, None] * 1000
@@ -891,10 +882,10 @@ def test_correction_reads_each_source_chunk_once_across_cropped_time_blocks(
     assert counts == expected_reads
     with open_dataset(store, 'reanalysis/correction') as result:
         np.testing.assert_array_equal(result.time, dates.astype('datetime64[ns]'))
-        np.testing.assert_array_equal(result.latitude, latitudes[1:43])
-        np.testing.assert_array_equal(result.longitude, longitudes[1:])
-        np.testing.assert_array_equal(result.TMP_corr, values[:, 1:43, 1:] - 2)
-        np.testing.assert_allclose(result.PRATE_corr, values[:, 1:43, 1:] / 2, rtol=1e-6)
+        np.testing.assert_array_equal(result.latitude, latitudes)
+        np.testing.assert_array_equal(result.longitude, longitudes)
+        np.testing.assert_array_equal(result.TMP_corr, values - 2)
+        np.testing.assert_allclose(result.PRATE_corr, values / 2, rtol=1e-6)
 
 
 @pytest.mark.usefixtures('stubbed_models')
@@ -906,7 +897,7 @@ def test_apply_loads_terrain_once_and_shares_it_between_correctors(
     loaded = []
     used = []
 
-    def read_terrain(store: Store):
+    def read_terrain(store: Store, **_kwargs):
         loaded.append(store)
         return shared
 
@@ -939,7 +930,7 @@ def test_apply_does_not_load_terrain_without_pending_days(
     store = get_store(tmp_path / 'unused-terrain.zarr')
     assert apply.correct_store(ERA5, root, get_file_store(tmp_path), store, end=first) == 1
 
-    def unexpected_load(_store: Store):
+    def unexpected_load(_store: Store, **_kwargs):
         pytest.fail('Terrain must not be loaded without pending days')
 
     monkeypatch.setattr(features, 'load_dem', unexpected_load)
@@ -1017,6 +1008,147 @@ def test_forecast_correction_uses_reanalysis_models_on_reanalysis_grid(tmp_path:
         variables=['TMP_corr'],
     )
     np.testing.assert_allclose(fresh, [[18, 18]])
+
+
+def test_global_forecast_interpolation_wraps_longitudes_and_reaches_poles():
+    store = MemoryStore()
+    lats = np.array([-60.0, -25.0, 25.0, 60.0], dtype=np.float32)
+    lons = np.array([-135.0, -45.0, 45.0, 135.0], dtype=np.float32)
+    values = lats[None, :, None] + np.array([10, 100, 200, 40], dtype=np.float32)
+    ds = xr.Dataset(
+        {'TMP': (('time', 'latitude', 'longitude'), values, {'units': 'degC'})},
+        coords={'time': [np.datetime64('2020-01-01')], 'latitude': lats, 'longitude': lons},
+    )
+    write_batch(store, CFS2_FORECAST.group_path, prepare_dataset(ds, crs='EPSG:4326'))
+    root = zarr.open_group(store, use_consolidated=False)
+    target_lats = np.array([-90.0, 0.0, 90.0], dtype=np.float32)
+    target_lons = np.array([-180.0, -157.5, 0.0, 157.5], dtype=np.float32)
+
+    with apply.open_regridded(CFS2_FORECAST, root, target_lats, target_lons) as read:
+        result = read(('TMP',), np.array([0], dtype=np.intp))
+
+    np.testing.assert_array_equal(result.latitude, target_lats)
+    np.testing.assert_array_equal(result.longitude, target_lons)
+    np.testing.assert_allclose(
+        result.TMP[0],
+        [[-35, -42.5, 90, -27.5], [25, 17.5, 150, 32.5], [85, 77.5, 210, 92.5]],
+    )
+
+
+def test_cfs2_cli_applies_antimeridian_region_from_trained_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from weatheasy._cli import main
+
+    weather = tmp_path / 'weather.zarr'
+    root = get_storage(str(weather))
+    lats, lons = np.arange(40, 61, 5), np.arange(-180, 180, 30)
+    days = np.array(['2020-01-01', '2020-01-02'], dtype='datetime64[D]')
+    temps = np.broadcast_to(np.arange(10, 22, dtype=np.float32), (2, 5, 12))
+    raw = xr.Dataset(
+        {
+            'TMP': (('time', 'latitude', 'longitude'), temps, {'units': 'degC'}),
+            'PRATE': (
+                ('time', 'latitude', 'longitude'),
+                np.full_like(temps, 4 / 21600),
+                {'units': 'kg m-2 s-1'},
+            ),
+        },
+        coords={'time': days, 'latitude': lats, 'longitude': lons},
+    )
+    write_batch(root.store, CFS2.group_path, prepare_dataset(raw, crs='EPSG:4326'))
+    forecast = raw.assign_coords(time=days + np.timedelta64(4, 'D')).copy(deep=True)
+    forecast['TMP'][0, 2, 0] = np.nan  # 50°N, 180°W
+    write_batch(root.store, CFS2_FORECAST.group_path, prepare_dataset(forecast, crs='EPSG:4326'))
+    root.attrs['updated'] = '2020-01-05'
+    native = tmp_path / 'input-dem.zarr'
+    xs, ys = np.arange(-177.5, 180, 5), np.arange(62.5, 35, -5)
+    xr.Dataset(
+        {'elevation': (('y', 'x'), np.full((len(ys), len(xs)), 123.0, np.float32))},
+        coords={'y': ys, 'x': xs},
+    ).to_zarr(native, zarr_format=3, consolidated=True)
+    stations_path, terrain_path = tmp_path / 'stations.parquet', tmp_path / 'terrain.zarr'
+    artifacts = tmp_path / 'artifacts'
+    stations = station_frame(date(2020, 1, 1))
+    stations['lon'] = np.repeat([150.0, -180.0, -150.0, 150.0, -180.0, -150.0], 2)
+    stations['lat'] = np.repeat([45.0, 45.0, 45.0, 55.0, 55.0, 55.0], 2)
+    stations['date'] = pd.to_datetime(stations['date'])
+    stations.to_parquet(stations_path)
+    monkeypatch.setitem(training._XGB_PARAMS, 'n_estimators', 4)
+    bbox = ['--bbox', '55', '150', '45', '-150']
+
+    main(
+        [
+            'correction',
+            'prepare-dem',
+            'cfs2',
+            '--store',
+            str(weather),
+            '--dem-source',
+            str(native),
+            '--output',
+            str(terrain_path),
+            *bbox,
+        ],
+        configure_logging=False,
+    )
+    main(
+        [
+            'correction',
+            'train',
+            'cfs2',
+            '--store',
+            str(weather),
+            '--stations',
+            str(stations_path),
+            '--artifacts',
+            str(artifacts),
+            '--cv-folds',
+            '0',
+            *bbox,
+        ],
+        configure_logging=False,
+    )
+    main(
+        [
+            'correction',
+            'apply',
+            'cfs2',
+            '--store',
+            str(weather),
+            '--dem',
+            str(terrain_path),
+            '--artifacts',
+            str(artifacts),
+        ],
+        configure_logging=False,
+    )
+
+    expected_lats, expected_lons = [45, 50, 55], [150, 180, 210]
+    with xr.open_zarr(terrain_path, consolidated=True, chunks=None) as result:
+        np.testing.assert_array_equal(result.latitude, expected_lats)
+        np.testing.assert_array_equal(result.longitude, expected_lons)
+        np.testing.assert_allclose(result.elevation, 123)
+    for source in (CFS2, CFS2_FORECAST):
+        with open_dataset(root.store, source.corrected_path(root)) as result:
+            np.testing.assert_array_equal(result.latitude, expected_lats)
+            np.testing.assert_array_equal(result.longitude, expected_lons)
+            missing = np.argwhere(np.isnan(result.TMP_corr.to_numpy()))
+            if source is CFS2_FORECAST:
+                np.testing.assert_array_equal(missing, [[0, 1, 1]])
+            else:
+                assert missing.size == 0
+    with open_dataset(root.store, CFS2.path(root)) as original:
+        np.testing.assert_array_equal(original.longitude, lons)
+        np.testing.assert_array_equal(original.TMP, temps)
+    terrain = features.load_dem(get_store(terrain_path))
+    model = TemperatureCorrector(CFS2, get_file_store(artifacts), terrain).load_artifacts()
+    original = model.correct(root, date(2020, 1, 1))['original']
+    np.testing.assert_array_equal(original, [[21, 10, 11]] * 3)
+    sampled = training.sample_reanalysis(
+        CFS2.with_bbox((55, 150, 45, -150)), root, stations, 'TMP', 1.0
+    )
+    assert set(sampled['lon']) == {150, 180, 210}
 
 
 @pytest.mark.usefixtures('stubbed_models')

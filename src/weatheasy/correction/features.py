@@ -113,15 +113,24 @@ def point_distances_km(target: NDArray, reference: NDArray) -> NDArray[np.float6
     )
 
 
-def load_dem(store: Store) -> Dem:
+def load_dem(
+    store: Store, *, grid: tuple[NDArray[np.float32], NDArray[np.float32]] | None = None
+) -> Dem:
     """Load terrain features from a prepared local or S3 Zarr store."""
     with xr.open_zarr(store, consolidated=False, chunks=None, decode_coords='all') as ds:
         if ds.attrs.get('build_status', 'complete') != 'complete':
             msg = 'DEM preparation is incomplete; finish preparation before using it'
             raise ValueError(msg)
+        lats = ds['latitude'].to_numpy().astype(np.float32)
+        lons = ds['longitude'].to_numpy().astype(np.float32)
+        if grid is not None and not (
+            np.array_equal(lats, grid[0]) and np.array_equal(lons, grid[1])
+        ):
+            msg = 'Terrain grid differs from the correction grid; run correction prepare-dem'
+            raise ValueError(msg)
         dem: Dem = {
-            'lats': ds['latitude'].to_numpy().astype(np.float32),
-            'lons': ds['longitude'].to_numpy().astype(np.float32),
+            'lats': lats,
+            'lons': lons,
             'elevation': ds['elevation'].to_numpy().astype(np.float32),
             'slope_we': ds['slope_we'].to_numpy().astype(np.float32),
             'slope_sn': ds['slope_sn'].to_numpy().astype(np.float32),

@@ -152,18 +152,18 @@ def build_climatology(
     wet_threshold: float | None = None,
 ) -> Climatology:
     """Stream committed raw days, excluding missing cells from every denominator."""
-    with open_dataset(root.store, source.path(root)) as ds:
-        view = source._crop(ds)  # noqa: SLF001
-        lats = view.latitude.to_numpy().astype(np.float32)
-        lons = view.longitude.to_numpy().astype(np.float32)
-        days = view.time.to_numpy().astype('datetime64[D]')
+    with open_dataset(root.store, source.path(root)) as raw:
+        ds = source.subset(raw)
+        lats = ds.latitude.to_numpy().astype(np.float32)
+        lons = ds.longitude.to_numpy().astype(np.float32)
+        days = ds.time.to_numpy().astype('datetime64[D]')
         shape = (12, len(lats), len(lons))
         sums = np.zeros(shape, np.float64)
         counts = np.zeros(shape, np.int32)
         wets = np.zeros(shape, np.int32) if wet_threshold is not None else None
         for i, day in enumerate(days):
             month = int(str(day)[5:7]) - 1
-            field = view[variable].isel(time=i).to_numpy().astype(np.float64) * scale
+            field = ds[variable].isel(time=i).to_numpy().astype(np.float64) * scale
             if wets is not None:
                 field = np.maximum(field, 0)
             finite = np.isfinite(field)

@@ -112,7 +112,13 @@ class PrecipCorrector:
         return str(self.climatology.metadata['training_id'])
 
     def correct(self, root: zarr.Group, day: date) -> dict[str, NDArray[np.float32]]:
-        data = self.source.read_day(root, self.source.precip_var, day)
+        climate = self.climatology
+        grid = (
+            (climate.lats, climate.lons)
+            if self.source.name == 'cfs2' and climate is not None
+            else None
+        )
+        data = self.source.read_day(root, self.source.precip_var, day, grid=grid)
         return self.correct_grid(day, *data)
 
     def correct_grid(

@@ -58,6 +58,7 @@ def test_training_reads_required_fields(
             artifacts='artifacts',
             stations=str(path),
             source='era5',
+            bbox=None,
             only=only,
             cv_folds=5,
             dem=None,

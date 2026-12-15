@@ -7,10 +7,10 @@ from weatheasy.correction.sources import SOURCES
 
 
 def run(args: Namespace) -> None:
+    source = SOURCES[args.source].with_bbox(args.bbox)
     storage = Storage(args.store, args.artifacts, args.stations, args.dem)
     weather = storage.group(args.store)
     artifacts = storage.files(args.artifacts)
-    source = SOURCES[args.source]
     columns = ['station_id', 'lat', 'lon', 'date', 'elevation', 'slope_we', 'slope_sn']
     if args.only in (None, 'temp'):
         columns.append('temperature')

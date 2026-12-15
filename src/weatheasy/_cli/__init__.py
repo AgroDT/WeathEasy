@@ -184,6 +184,19 @@ def _add_download(groups: _SubParsersAction[ArgumentParser]) -> None:
             )
 
 
+def _correction_bbox(parser: ArgumentParser) -> None:
+    parser.add_argument(
+        '--bbox',
+        type=float,
+        nargs=4,
+        metavar=('NORTH', 'WEST', 'SOUTH', 'EAST'),
+        help=(
+            'CFSv2 correction bounds in WGS84 degrees; WEST > EAST crosses the '
+            'antimeridian, omitted uses the whole prepared grid'
+        ),
+    )
+
+
 def _dem_source(parser: ArgumentParser) -> None:
     parser.add_argument(
         '--dem-source',
@@ -233,6 +246,7 @@ def _add_correction(groups: _SubParsersAction[ArgumentParser]) -> None:
     _store(prepare, required=True)
     prepare.add_argument('--output', '-o', required=True, help='terrain Zarr path or s3:// URI')
     _dem_source(prepare)
+    _correction_bbox(prepare)
     prepare.add_argument('--overwrite', action='store_true', help='replace an existing output')
     stations = actions.add_parser(
         'prepare-stations',
@@ -287,6 +301,7 @@ def _add_correction(groups: _SubParsersAction[ArgumentParser]) -> None:
             ),
         )
         if action == 'train':
+            _correction_bbox(sub)
             sub.add_argument('--dem', help='prepared terrain Zarr for forecast quality report')
             sub.add_argument(
                 '--stations',
