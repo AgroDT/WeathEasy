@@ -668,6 +668,43 @@ def test_training_reports_and_skips_stations_outside_cell_bounds(
         training.sample_reanalysis(ERA5, root, stations[stations.station_id == 2], 'TMP', 1)
 
 
+@pytest.mark.parametrize('with_climate', [False, True], ids=['sample', 'combined'])
+def test_training_tracks_station_moves_with_duplicate_row_labels(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, *, with_climate: bool
+):
+    root, _, _ = heterogeneous_store(tmp_path, ERA5)
+    # Station B moves from the southwest cell to the northeast tie, then outside.
+    stations = pd.DataFrame(
+        {
+            'station_id': ['B', 'A', 'B', 'B', 'A', 'B', 'A'],
+            'lat': [55.5, 55, 55, 54, 55, 54, 55],
+            'lon': [37.5, 37, 37, 37, 37, 37, 37],
+            'date': pd.Timestamp('2020-01-01')
+            + pd.to_timedelta([24, 0, 0, 48, 24, 72, 48], unit='h'),
+        },
+        index=[1, 1, 3, 5, 5, 1, 8],
+    )
+    original = stations.copy()
+    if with_climate:
+        sampled, _ = training._training_inputs(ERA5, root, stations, 'TMP', 1.0)
+    else:
+        sampled = training.sample_reanalysis(ERA5, root, stations, 'TMP', 1.0)
+
+    expected = (
+        original.iloc[[1, 2, 0, 4]]
+        .reset_index(drop=True)
+        .assign(
+            reanalysis=np.array([7, 7, 20, 13], dtype=np.float32),
+            _lat_index=[0, 0, 1, 0],
+            _lon_index=[0, 0, 1, 0],
+        )
+    )
+    pd.testing.assert_frame_equal(sampled, expected)
+    pd.testing.assert_frame_equal(stations, original)
+    assert caplog.text.count('station B (') == 1
+    assert 'skipping 2 station-days' in caplog.text
+
+
 def test_station_temperature_sampling(station_weather: tuple):
     root, _, station = station_weather
     sampled = training.sample_reanalysis(ERA5, root, station, 'TMP', 1.0)

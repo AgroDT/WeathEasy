@@ -9,13 +9,11 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections import Counter
 from typing import TYPE_CHECKING, Any, cast
 
 import joblib
 import numpy as np
 import pandas as pd
-import xarray as xr
 import xgboost as xgb
 from sklearn.model_selection import GroupKFold
 
@@ -39,7 +37,7 @@ from .precip import (
 from .sources import DailyGridReader
 from .temperature import CORRECTION_THRESHOLD, FEATURE_COLS
 from weatheasy import const
-from weatheasy.storage import StorageError, open_dataset, select_point
+from weatheasy.storage import StorageError, open_dataset, point_indices
 
 
 if TYPE_CHECKING:
@@ -47,6 +45,7 @@ if TYPE_CHECKING:
     from datetime import date
     from pathlib import Path
 
+    import xarray as xr
     import zarr
     from numpy.typing import NDArray
 
@@ -135,27 +134,30 @@ def _training_inputs(
 
 def _station_positions(
     source: Source, ds: xr.Dataset, stations: pd.DataFrame
-) -> tuple[pd.DataFrame, dict[tuple, tuple[int, int]], float]:
+) -> tuple[NDArray[np.intp], NDArray[np.intp], float]:
+    """Map each observation to a station location and each location to a grid cell."""
     lats, lons = (
         ds.latitude.to_numpy().astype(np.float32),
         ds.longitude.to_numpy().astype(np.float32),
     )
-    coordinates = xr.Dataset(
-        coords={'latitude': lats.astype(np.float64), 'longitude': lons.astype(np.float64)},
-    )
-    station_keys = list(stations[['station_id', 'lat', 'lon']].itertuples(index=False, name=None))
-    counts = Counter(station_keys)
-    positions: dict[tuple, tuple[int, int]] = {}
+    lat_axis, lon_axis = lats.astype(np.float64), lons.astype(np.float64)
+    # A station may have moved during the observation period.
+    locations = stations.groupby(['station_id', 'lat', 'lon'], sort=False, dropna=False)
+    codes = np.asarray(locations.ngroup(), dtype=np.intp)
+    counts = locations.size()
+    del locations
+    positions = np.full((len(counts), 2), -1, dtype=np.intp)
     skipped = 0
     south = float(lats[0] - (lats[1] - lats[0]) / 2)
     north = float(lats[-1] + (lats[-1] - lats[-2]) / 2)
     west = float(lons[0] - (lons[1] - lons[0]) / 2)
     east = float(lons[-1] + (lons[-1] - lons[-2]) / 2)
-    for key, count in counts.items():
-        station_id, latitude, longitude = key
+    for code, (key, count) in enumerate(counts.items()):
+        station_id, latitude, longitude = cast('tuple', key)
         try:
-            point = select_point(
-                coordinates,
+            positions[code] = point_indices(
+                lat_axis,
+                lon_axis,
                 latitude=float(latitude),
                 longitude=float(longitude),
             )
@@ -174,23 +176,35 @@ def _station_positions(
                 east,
                 count,
             )
-            continue
-        positions[key] = (
-            int(np.searchsorted(lats, point.latitude.item())),
-            int(np.searchsorted(lons, point.longitude.item())),
-        )
+    inside = np.count_nonzero(positions[:, 0] >= 0)
     _LOG.info(
         '%s: station coverage: %d inside, %d outside; skipped %d station-days',
         source.name,
-        len(positions),
-        len(counts) - len(positions),
+        inside,
+        len(counts) - inside,
         skipped,
     )
-    if not positions:
+    if not inside:
         msg = f'No station-days inside the prepared {source.name} grid'
         raise RuntimeError(msg)
-    stations = stations.loc[[key in positions for key in station_keys]]
-    return stations, positions, west
+    return codes, positions, west
+
+
+def _observation_rows(
+    stations: pd.DataFrame, codes: NDArray[np.intp], positions: NDArray[np.intp]
+) -> dict[np.datetime64, list[NDArray[np.intp]]]:
+    """Group positional row indices by day, preserving distinct timestamps and row order."""
+    inside = positions[:, 0] >= 0
+    filter_rows = not inside.all()
+    observations: dict[np.datetime64, list[NDArray[np.intp]]] = {}
+    for key, indices in stations.groupby('date').indices.items():
+        rows = np.asarray(indices, dtype=np.intp)
+        if filter_rows:
+            rows = rows[inside[codes[rows]]]
+        if len(rows):
+            stamp = cast('pd.Timestamp', key)
+            observations.setdefault(np.datetime64(stamp.date()), []).append(rows)
+    return observations
 
 
 def _sample_grids(
@@ -202,13 +216,9 @@ def _sample_grids(
     *,
     climate: ClimatologyAccumulator | None = None,
 ) -> pd.DataFrame:
-    stations, positions, west = _station_positions(source, ds, stations)
+    codes, positions, west = _station_positions(source, ds, stations)
     days = climate.days if climate is not None else ds.time.to_numpy().astype('datetime64[D]')
-    groups = stations.groupby('date')
-    observations: dict[np.datetime64, list[pd.Timestamp]] = {}
-    for key in groups.indices:
-        stamp = cast('pd.Timestamp', key)
-        observations.setdefault(np.datetime64(stamp.date()), []).append(stamp)
+    observations = _observation_rows(stations, codes, positions)
     if observations.keys().isdisjoint(days):
         msg = 'No station-days overlapped the reanalysis store'
         raise RuntimeError(msg)
@@ -220,14 +230,9 @@ def _sample_grids(
         raw = reader.read(i)
         if climate is not None:
             climate.add(day, raw)
-        for stamp in observations.get(day, []):
-            group = groups.get_group(stamp)
-            indices = [
-                positions[key]
-                for key in group[['station_id', 'lat', 'lon']].itertuples(index=False, name=None)
-            ]
-            li, lo = np.asarray(indices).T
-            out = group.copy()
+        for rows in observations.get(day, []):
+            li, lo = positions[codes[rows]].T
+            out = stations.iloc[rows]
             if source.name == 'cfs2':
                 out['lon'] = ((out['lon'].astype(np.float64) - west) % 360 + west).astype(
                     np.float32
