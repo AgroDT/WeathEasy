@@ -33,4 +33,6 @@ def run(args: Namespace) -> None:
         test=(args.test_begin, args.test_end),
         coastline=args.coastline,
         cv_folds=args.cv_folds,
+        threads=args.threads,
+        jobs=args.jobs,
     )

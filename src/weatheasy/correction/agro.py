@@ -14,6 +14,7 @@ import pandas as pd
 import sklearn
 import xarray as xr
 from sklearn.ensemble import HistGradientBoostingRegressor
+from threadpoolctl import threadpool_limits
 
 from .climatology import ModelArtifacts, write_manifest
 from weatheasy.storage import StorageError, open_dataset, point_indices
@@ -225,6 +226,7 @@ def train_fields(
     *,
     train: tuple[date, date] = TRAIN,
     test: tuple[date, date] = TEST,
+    threads: int | None = None,
 ) -> Iterator[tuple[str, dict]]:
     """Share observation and grid preparation while fitting one field at a time."""
     if not fields:
@@ -240,8 +242,12 @@ def train_fields(
                 raw = stack.enter_context(open_dataset(root.store, path))
                 grids[path] = _TrainingGrid(current.subset(raw), rows)
             paired = grids[path].sample(rows, field, valid)
-            yield field, _fit_field(current, artifacts, rows, paired, field, train=train, test=test)
+            with threadpool_limits(limits=threads, user_api='openmp'):
+                metadata = _fit_field(
+                    current, artifacts, rows, paired, field, train=train, test=test
+                )
             del paired
+            yield field, metadata
 
 
 def _fit_field(

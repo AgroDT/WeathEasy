@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import joblib
 import numpy as np
@@ -41,7 +41,7 @@ from weatheasy.storage import StorageError, open_dataset, point_indices
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
     from datetime import date
     from pathlib import Path
 
@@ -70,9 +70,26 @@ _XGB_PARAMS = {
     'colsample_bytree': 0.8,
     'device': 'cpu',
     'tree_method': 'hist',
-    'n_jobs': -1,
     'random_state': 42,
 }
+
+
+class _TrainingCPU(NamedTuple):
+    threads: int
+    jobs: int
+    cv_threads: int
+
+
+def _training_cpu(threads: int | None, jobs: int | None, folds: int) -> _TrainingCPU:
+    """Keep automatic CV sequential to bound the number of live training matrices."""
+    if (threads is not None and threads < 1) or (jobs is not None and jobs < 1):
+        msg = 'Training threads and jobs must be positive'
+        raise ValueError(msg)
+    cores = joblib.cpu_count(only_physical_cores=True)
+    workers = min(jobs or 1, max(1, folds))
+    return _TrainingCPU(
+        threads or min(8, cores), workers, threads or min(8, max(1, cores // workers))
+    )
 
 
 # ── Data preparation ────────────────────────────────────────────────────────
@@ -265,14 +282,16 @@ def build_temp_artifacts(
     artifacts: FileStore,
     *,
     cv_folds: int = CV_FOLDS,
+    cpu: _TrainingCPU | None = None,
 ) -> None:
     """Train the temperature corrector for ``source`` and write its artifacts."""
+    cpu = cpu or _training_cpu(None, None, cv_folds)
     stations = prepare_stations(observations, ['temperature'])
     sampled, climate = _training_inputs(source, root, stations, source.temp_var, 1.0)
     dataset = _temp_features(sampled, climate)
     del stations, sampled
     matrix = dataset[FEATURE_COLS].to_numpy(dtype=np.float32)
-    model = _train_bias_regressor(matrix, dataset['bias'].to_numpy(np.float32))
+    model = _train_bias_regressor(matrix, dataset['bias'].to_numpy(np.float32), cpu.threads)
     lats, lons = climate.lats, climate.lons
     seasonal = idw_seasonal(dataset, 'era5_seasonal_bias', lats, lons)
 
@@ -280,6 +299,8 @@ def build_temp_artifacts(
     out.fs.makedirs(out.root, exist_ok=True)
     climate.metadata['training_id'] = uuid.uuid4().hex
     climate.save(out)
+    # The training host's thread budget must not follow the model to inference.
+    model.set_params(n_jobs=-1)
     with out.open('model.joblib', 'wb') as stream:
         joblib.dump(model, stream)
     with out.open('seasonal_bias_grid.npz', 'wb') as stream:
@@ -296,7 +317,9 @@ def build_temp_artifacts(
         source,
         artifacts,
         'temp',
-        cross_validate_temp(dataset, cv_folds, matrix=matrix),
+        cross_validate_temp(
+            dataset, cv_folds, matrix=matrix, threads=cpu.cv_threads, jobs=cpu.jobs
+        ),
         observed='temperature',
     )
 
@@ -320,8 +343,10 @@ def _temp_features(sampled: pd.DataFrame, climate: Climatology) -> pd.DataFrame:
     return dataset
 
 
-def _train_bias_regressor(matrix: NDArray[np.float32], bias: NDArray[np.float32]) -> Any:
-    model = xgb.XGBRegressor(**_XGB_PARAMS)
+def _train_bias_regressor(
+    matrix: NDArray[np.float32], bias: NDArray[np.float32], threads: int | None
+) -> Any:
+    model = xgb.XGBRegressor(**_XGB_PARAMS, n_jobs=threads)
     model.fit(matrix, bias, verbose=False)
     _LOG.info('Trained temperature regressor on %d rows', len(matrix))
     return model
@@ -437,8 +462,10 @@ def build_precip_artifacts(
     *,
     coastline: Coastline,
     cv_folds: int = CV_FOLDS,
+    cpu: _TrainingCPU | None = None,
 ) -> None:
     """Train the two-stage precipitation corrector for ``source`` and write its artifacts."""
+    cpu = cpu or _training_cpu(None, None, cv_folds)
     stations = prepare_stations(observations, ['precipitation'])
     sampled, climate = _training_inputs(
         source, root, stations, source.precip_var, source.precip_to_mm, wet_threshold=WET_THRESHOLD
@@ -448,7 +475,7 @@ def build_precip_artifacts(
     del stations, sampled
     matrix = dataset[WET_FEAT].to_numpy(dtype=np.float32, copy=True)
     (clf, reg, threshold), (fallback_clf, fallback_reg, fallback_threshold) = _train_precip_models(
-        dataset, matrix
+        dataset, matrix, threads=cpu.threads
     )
 
     lats, lons = climate.lats, climate.lons
@@ -463,8 +490,11 @@ def build_precip_artifacts(
     climate.metadata['training_id'] = uuid.uuid4().hex
     climate.metadata['coastline_sha256'] = coastline.sha256
     climate.save(out)
+    models = (clf, reg, fallback_clf, fallback_reg)
+    for model in models:
+        model.set_params(n_jobs=-1)
     with out.write_atomic('model.joblib') as stream:
-        joblib.dump((clf, reg, fallback_clf, fallback_reg), stream)
+        joblib.dump(models, stream)
     with out.open('train_coords.npy', 'wb') as stream:
         np.save(stream, train_coords)
     with out.open('log_dist_coast.npy', 'wb') as stream:
@@ -485,7 +515,9 @@ def build_precip_artifacts(
         source,
         artifacts,
         'precip',
-        cross_validate_precip(dataset, cv_folds, matrix=matrix),
+        cross_validate_precip(
+            dataset, cv_folds, matrix=matrix, threads=cpu.cv_threads, jobs=cpu.jobs
+        ),
         observed='obs_precip',
     )
 
@@ -529,7 +561,10 @@ def _precip_features(
 
 
 def _train_precip_models(
-    dataset: pd.DataFrame, matrix: NDArray[np.float32], rows: NDArray | None = None
+    dataset: pd.DataFrame,
+    matrix: NDArray[np.float32],
+    rows: NDArray | None = None,
+    threads: int | None = None,
 ) -> tuple[_PrecipModel, _PrecipModel]:
     """Fit both variants using one writable matrix, restoring shared features for CV."""
     wet = dataset['obs_wet'].to_numpy()
@@ -540,10 +575,10 @@ def _train_precip_models(
         amount = amount[rows]
     wet_rows = np.flatnonzero(wet == 1)
     wet_amount = amount[wet_rows]
-    full = _train_two_stage(matrix, wet, wet_rows, wet_amount)
+    full = _train_two_stage(matrix, wet, wet_rows, wet_amount, threads)
     matrix[:, _SEASONAL_INDICES] = 0
     try:
-        fallback = _train_two_stage(matrix, wet, wet_rows, wet_amount)
+        fallback = _train_two_stage(matrix, wet, wet_rows, wet_amount, threads)
     finally:
         if rows is None:
             for column, index in zip(_PRECIP_SEASONAL, _SEASONAL_INDICES, strict=True):
@@ -552,11 +587,15 @@ def _train_precip_models(
 
 
 def _train_two_stage(
-    matrix: NDArray[np.float32], wet: NDArray, wet_rows: NDArray, wet_amount: NDArray
+    matrix: NDArray[np.float32],
+    wet: NDArray,
+    wet_rows: NDArray,
+    wet_amount: NDArray,
+    threads: int | None,
 ) -> _PrecipModel:
-    clf = xgb.XGBClassifier(**_XGB_PARAMS, eval_metric='logloss')
+    clf = xgb.XGBClassifier(**_XGB_PARAMS, n_jobs=threads, eval_metric='logloss')
     clf.fit(matrix, wet, verbose=False)
-    reg = xgb.XGBRegressor(**_XGB_PARAMS)
+    reg = xgb.XGBRegressor(**_XGB_PARAMS, n_jobs=threads)
     reg.fit(matrix[wet_rows], wet_amount, verbose=False)
     threshold = _tune_threshold(clf.predict_proba(matrix)[:, 1], float(wet.mean()))
     return clf, reg, threshold
@@ -583,6 +622,8 @@ def build_artifacts(
     only: str | None = None,
     coastline: Path | None = None,
     cv_folds: int = CV_FOLDS,
+    threads: int | None = None,
+    jobs: int | None = None,
     train: tuple[date, date] = agro.TRAIN,
     test: tuple[date, date] = agro.TEST,
 ) -> None:
@@ -592,6 +633,13 @@ def build_artifacts(
     combined ``quality_report.md`` at the artifact root. ``cv_folds=0`` skips the
     cross-validated scores, which retrain the models once per fold.
     """
+    cpu = _training_cpu(threads, jobs, cv_folds if only in (None, 'temp', 'precip') else 0)
+    _LOG.info(
+        'CPU training: threads=%d, CV jobs=%d, threads per fold=%d',
+        cpu.threads,
+        cpu.jobs,
+        cpu.cv_threads,
+    )
     coast = None
     if only in (None, 'precip'):
         if coastline is None:
@@ -609,7 +657,14 @@ def build_artifacts(
             msg = f'{path}: daily source field {field} is absent'
             raise ValueError(msg)
     if only in (None, 'temp'):
-        build_temp_artifacts(source, root, observations, artifacts, cv_folds=cv_folds)
+        build_temp_artifacts(
+            source,
+            root,
+            observations,
+            artifacts,
+            cv_folds=cv_folds,
+            cpu=cpu,
+        )
     if coast is not None:
         build_precip_artifacts(
             source,
@@ -618,10 +673,18 @@ def build_artifacts(
             artifacts,
             coastline=coast,
             cv_folds=cv_folds,
+            cpu=cpu,
         )
 
     for field, metadata in agro.train_fields(
-        source, root, artifacts, observations, seasonal, train=train, test=test
+        source,
+        root,
+        artifacts,
+        observations,
+        seasonal,
+        train=train,
+        test=test,
+        threads=cpu.threads,
     ):
         scores = metadata.pop('validation')
         section = field.lower() if metadata['accepted'] else field.lower() + '_candidate'
@@ -663,8 +726,23 @@ def _cv_splits(dataset: pd.DataFrame, folds: int) -> Iterator[tuple[NDArray, NDA
     return GroupKFold(n_splits=folds).split(dataset, groups=dataset['station_id'])
 
 
+def _run_folds(
+    splits: Iterator[tuple[NDArray, NDArray]],
+    run: Callable[[NDArray, NDArray], None],
+    jobs: int,
+) -> int:
+    # Each fold writes disjoint held-out rows. Limit queued index arrays as well as workers.
+    scheduled = joblib.Parallel(n_jobs=jobs, require='sharedmem', pre_dispatch=jobs, batch_size=1)
+    return len(scheduled(joblib.delayed(run)(train, test) for train, test in splits))
+
+
 def cross_validate_temp(
-    dataset: pd.DataFrame, folds: int, *, matrix: NDArray[np.float32] | None = None
+    dataset: pd.DataFrame,
+    folds: int,
+    *,
+    matrix: NDArray[np.float32] | None = None,
+    threads: int | None = None,
+    jobs: int = 1,
 ) -> tuple[pd.DataFrame, int] | None:
     """Corrected temperature of each held-out station, as inference would produce it."""
     splits = _cv_splits(dataset, folds)
@@ -676,19 +754,20 @@ def cross_validate_temp(
     raw = dataset['reanalysis'].to_numpy()
     locations = dataset[['lat', 'lon', 'month', 'station_id', 'era5_seasonal_bias']]
     corrected = np.full(len(dataset), np.nan, np.float32)
-    count = 0
-    for train_idx, test_idx in splits:
-        count += 1
+
+    def run(train_idx: NDArray, test_idx: NDArray) -> None:
         seasonal = idw_points(
             locations.iloc[train_idx], 'era5_seasonal_bias', locations.iloc[test_idx]
         )
-        model = _train_bias_regressor(matrix[train_idx], target[train_idx])
+        model = _train_bias_regressor(matrix[train_idx], target[train_idx], threads)
         test = matrix[test_idx]
         test[:, FEATURE_COLS.index('era5_seasonal_bias')] = seasonal
         bias = model.predict(test).astype(np.float32)
         bias[np.abs(seasonal) < CORRECTION_THRESHOLD] = 0.0
         corrected[test_idx] = raw[test_idx] - bias
         del test
+
+    count = _run_folds(splits, run, jobs)
     frame = dataset[['station_id', 'date', 'temperature']].assign(
         raw=dataset['reanalysis'].to_numpy(), corrected=corrected
     )
@@ -696,7 +775,12 @@ def cross_validate_temp(
 
 
 def cross_validate_precip(
-    dataset: pd.DataFrame, folds: int, *, matrix: NDArray[np.float32] | None = None
+    dataset: pd.DataFrame,
+    folds: int,
+    *,
+    matrix: NDArray[np.float32] | None = None,
+    threads: int | None = None,
+    jobs: int = 1,
 ) -> tuple[pd.DataFrame, int] | None:
     """Corrected precipitation of each held-out station, as inference would produce it.
 
@@ -711,9 +795,8 @@ def cross_validate_precip(
     locations = dataset[['station_id', 'lat', 'lon', 'month', *_PRECIP_SEASONAL]]
     raw = dataset['era5_precip'].to_numpy()
     corrected = np.full(len(dataset), np.nan, np.float32)
-    count = 0
-    for train_idx, test_idx in splits:
-        count += 1
+
+    def run(train_idx: NDArray, test_idx: NDArray) -> None:
         train = locations.iloc[train_idx]
         test = locations.iloc[test_idx]
         seasonal = _idw_points(train, _PRECIP_SEASONAL, test)
@@ -724,7 +807,7 @@ def cross_validate_precip(
         del train, test
         near_station = features.point_distances_km(stations, train_coords).min(axis=1)
         near = (near_station < HYBRID_RADIUS_KM)[inverse.ravel()]
-        full, fallback = _train_precip_models(dataset, matrix, train_idx)
+        full, fallback = _train_precip_models(dataset, matrix, train_idx, threads)
         result = np.zeros(len(test_idx), np.float32)
         if near.any():
             local = matrix[test_idx[near]]
@@ -740,6 +823,8 @@ def cross_validate_precip(
         suppress = np.abs(seasonal['precip_wet_bias']) < WET_BIAS_THRESHOLD
         result[suppress] = raw[test_idx[suppress]]
         corrected[test_idx] = np.maximum(result, 0.0)
+
+    count = _run_folds(splits, run, jobs)
     frame = dataset[['station_id', 'date', 'obs_precip']].assign(
         raw=dataset['era5_precip'].to_numpy(), corrected=corrected
     )

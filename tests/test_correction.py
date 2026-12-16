@@ -6,8 +6,10 @@ from collections import Counter
 from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
+from threading import Barrier
 from typing import Any
 
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
@@ -1534,6 +1536,33 @@ def station_frame(first: date, days: int = 2, stations: int = 6) -> pd.DataFrame
     return frame
 
 
+@pytest.mark.parametrize(
+    ('cores', 'threads', 'jobs', 'folds', 'expected'),
+    [
+        (16, None, None, 5, (8, 1, 8)),
+        (3, None, None, 5, (3, 1, 3)),
+        (8, None, 2, 5, (8, 2, 4)),
+        (8, None, 4, 2, (8, 2, 4)),
+        (2, None, 4, 5, (2, 4, 1)),
+        (8, 3, 4, 0, (3, 1, 3)),
+        (8, 3, 4, 5, (3, 4, 3)),
+    ],
+)
+def test_training_cpu_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cores: int,
+    threads: int | None,
+    jobs: int | None,
+    folds: int,
+    expected: tuple[int, int, int],
+):
+    monkeypatch.setattr(
+        joblib, 'cpu_count', lambda *, only_physical_cores: cores if only_physical_cores else 32
+    )
+    assert training._training_cpu(threads, jobs, folds) == expected
+
+
 def test_precipitation_training_reuses_features_and_restores_seasonal_columns(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1546,6 +1575,9 @@ def test_precipitation_training_reuses_features_and_restores_seasonal_columns(
     predictions = []
 
     class Recorder:
+        def __init__(self, *, n_jobs: int, **_kwargs) -> None:
+            assert n_jobs == 3
+
         def fit(self, x: np.ndarray, y: np.ndarray, **_kwargs):
             fits.append((x.copy(), y.copy()))
 
@@ -1556,9 +1588,9 @@ def test_precipitation_training_reuses_features_and_restores_seasonal_columns(
             probs = np.array([0.125, split, 0.75, 0.875])
             return np.column_stack((1 - probs, probs))
 
-    monkeypatch.setattr(training.xgb, 'XGBClassifier', lambda **_kwargs: Recorder())
-    monkeypatch.setattr(training.xgb, 'XGBRegressor', lambda **_kwargs: Recorder())
-    full, fallback = training._train_precip_models(dataset, matrix)
+    monkeypatch.setattr(training.xgb, 'XGBClassifier', Recorder)
+    monkeypatch.setattr(training.xgb, 'XGBRegressor', Recorder)
+    full, fallback = training._train_precip_models(dataset, matrix, threads=3)
     assert (full[2], fallback[2]) == pytest.approx((0.26, 0.51))
     expected_far = original.copy()
     expected_far[
@@ -1574,7 +1606,10 @@ def test_precipitation_training_reuses_features_and_restores_seasonal_columns(
     np.testing.assert_array_equal(matrix, original, strict=True)
 
 
-def test_cv_uses_fold_seasonality_and_preserves_feature_matrices(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize('jobs', [1, 2])
+def test_cv_uses_fold_seasonality_and_preserves_feature_matrices(
+    monkeypatch: pytest.MonkeyPatch, jobs: int
+):
     # Three stations per fold. Two are near the opposite fold, one is far away.
     even, odd = np.arange(0, 6, 2), np.arange(1, 6, 2)
     monkeypatch.setattr(training, '_cv_splits', lambda *_args: iter([(even, odd), (odd, even)]))
@@ -1597,9 +1632,16 @@ def test_cv_uses_fold_seasonality_and_preserves_feature_matrices(monkeypatch: py
         def predict(self, x: np.ndarray):
             return x[:, FEATURE_COLS.index('era5_seasonal_bias')]
 
-    monkeypatch.setattr(training, '_train_bias_regressor', lambda *_args: SeasonalBias())
+    barrier = Barrier(jobs, timeout=10)
+
+    def train_temp(_matrix: np.ndarray, _target: np.ndarray, threads: int):
+        assert threads == 3
+        barrier.wait()
+        return SeasonalBias()
+
+    monkeypatch.setattr(training, '_train_bias_regressor', train_temp)
     temp = data[FEATURE_COLS].to_numpy(dtype=np.float32, copy=True)
-    validated = training.cross_validate_temp(data, 2, matrix=temp)
+    validated = training.cross_validate_temp(data, 2, matrix=temp, threads=3, jobs=jobs)
     assert validated is not None
     np.testing.assert_array_equal(validated[0]['corrected'], [9, 10, 9, 10, 9, 10])
     np.testing.assert_array_equal(temp, data[FEATURE_COLS].to_numpy(np.float32))
@@ -1615,9 +1657,15 @@ def test_cv_uses_fold_seasonality_and_preserves_feature_matrices(monkeypatch: py
 
     full = (AlwaysWet(), SeasonalAmount(1), 0.5)
     fallback = (AlwaysWet(), SeasonalAmount(9), 0.5)
-    monkeypatch.setattr(training, '_train_precip_models', lambda *_args: (full, fallback))
+
+    def train_precip(_data: pd.DataFrame, _matrix: np.ndarray, _rows: np.ndarray, threads: int):
+        assert threads == 3
+        barrier.wait()
+        return full, fallback
+
+    monkeypatch.setattr(training, '_train_precip_models', train_precip)
     precip = data[WET_FEAT].to_numpy(dtype=np.float32, copy=True)
-    validated = training.cross_validate_precip(data, 2, matrix=precip)
+    validated = training.cross_validate_precip(data, 2, matrix=precip, threads=3, jobs=jobs)
     assert validated is not None
     np.testing.assert_allclose(validated[0]['corrected'], [6, 4, 6, 4, 9, 9], rtol=1e-6)
     np.testing.assert_array_equal(precip, data[WET_FEAT].to_numpy(np.float32))
@@ -1638,7 +1686,13 @@ def test_training_writes_cross_validated_quality_report(
             only=name,
             coastline=coastline_path,
             cv_folds=3,
+            jobs=2,
+            threads=1,
         )
+        with artifacts.child('era5', name).open('model.joblib') as stream:
+            fitted = joblib.load(stream)
+        models = (fitted,) if name == 'temp' else fitted
+        assert all(model.n_jobs == -1 for model in models)
     report = json.loads((tmp_path / 'artifacts' / 'era5' / quality.REPORT_JSON).read_text())
     assert report['source'] == 'era5'
     temp = report['temp']

@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import importlib
 import logging
-from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser, _SubParsersAction
+from argparse import (
+    ArgumentDefaultsHelpFormatter,
+    ArgumentParser,
+    ArgumentTypeError,
+    _SubParsersAction,
+)
 from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -31,6 +36,15 @@ def _store(parser: ArgumentParser, *, source: str = '', required: bool = False) 
         default=None if required else str(Path.cwd() / 'weatheasy' / f'{source}.zarr'),
         help='weather Zarr store, local path or s3:// URI',
     )
+
+
+def _training_count(value: str) -> int | None:
+    if value == 'auto':
+        return None
+    if not value.isdecimal() or int(value) < 1:
+        msg = "expected 'auto' or a positive integer"
+        raise ArgumentTypeError(msg)
+    return int(value)
 
 
 def _build_parser() -> ArgumentParser:
@@ -328,6 +342,20 @@ def _add_correction(groups: _SubParsersAction[ArgumentParser]) -> None:
                 default=value,
                 help='inclusive date for tmin, tmax, wind, rh and dpt',
             )
+        sub.add_argument(
+            '--threads',
+            type=_training_count,
+            default='auto',
+            metavar='N|auto',
+            help='CPU threads per model for XGBoost and seasonal training',
+        )
+        sub.add_argument(
+            '--jobs',
+            type=_training_count,
+            default='auto',
+            metavar='N|auto',
+            help='concurrent station CV folds for temp and precip',
+        )
         sub.add_argument(
             '--cv-folds',
             type=int,

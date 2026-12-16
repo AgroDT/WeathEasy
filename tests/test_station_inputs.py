@@ -77,6 +77,8 @@ def test_training_reads_required_fields(
             test_end=correction_train.agro.TEST[1],
             only=only,
             cv_folds=5,
+            threads=None,
+            jobs=None,
         )
     )
     assert len(captured) == 1

@@ -42,13 +42,13 @@ python3 -m weatheasy -v
 The base package supports local queries of prepared weather data, CMIP6
 preparation, and DEM preparation. Install extras for the workflows you use:
 
-| Extra | Enables |
-| --- | --- |
-| `s3` | S3 access for weather data, DEM, model artifacts, station inputs and results |
-| `web` | The API launched with `uvicorn weatheasy.web:create_app --factory` |
-| `prepare` | CFS2 GRIB decoding and ERA5 downloads through CDS |
-| `correction` | Training and applying bias correction models |
-| `emdna` | Interpolation of station observations |
+| Extra        | Enables                                                                      |
+| ------------ | ---------------------------------------------------------------------------- |
+| `s3`         | S3 access for weather data, DEM, model artifacts, station inputs and results |
+| `web`        | The API launched with `uvicorn weatheasy.web:create_app --factory`           |
+| `prepare`    | CFS2 GRIB decoding and ERA5 downloads through CDS                            |
+| `correction` | Training and applying bias correction models                                 |
+| `emdna`      | Interpolation of station observations                                        |
 
 For example, querying S3 through the web API needs `s3,web`, while downloading
 CFS2 or ERA5 into S3 needs `s3,prepare`:
@@ -134,13 +134,13 @@ forecast if necessary. See [below](#download-cli) for details.
 several weeks, depending on network bandwidth, the state of the source data
 servers, and (possibly) star positions.
 
-| Command | Required extra for local data |
-| --- | --- |
-| `query`, `list-vars`, `download cmip6`, `agro point`, `agro compare` | Base package |
-| `download cfs2`, `download era5` | `prepare` |
-| `correction train`, `correction evaluate`, `correction apply`, `correction prepare-dem`, `correction prepare-stations` | `correction` |
-| `download cfs2 --artifacts ...`, `download era5 --artifacts ...` | `prepare` and `correction` |
-| `emdna temperature`, `emdna precipitation` | `emdna` |
+| Command                                                                                                                | Required extra for local data |
+| ---------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
+| `query`, `list-vars`, `download cmip6`, `agro point`, `agro compare`                                                   | Base package                  |
+| `download cfs2`, `download era5`                                                                                       | `prepare`                     |
+| `correction train`, `correction evaluate`, `correction apply`, `correction prepare-dem`, `correction prepare-stations` | `correction`                  |
+| `download cfs2 --artifacts ...`, `download era5 --artifacts ...`                                                       | `prepare` and `correction`    |
+| `emdna temperature`, `emdna precipitation`                                                                             | `emdna`                       |
 
 All CLI commands can be invoked as `weatheasy ...` or `python -m weatheasy ...`.
 The web application is launched separately with `uvicorn weatheasy.web:create_app --factory`.
@@ -293,12 +293,12 @@ weatheasy query {cfs2,cmip6,era5} --store STORE -o PATH begin end latitude longi
 
 Where:
 
-  - `STORE` is the same as for downloading
-  - `PATH` is a path to write results to (by default, results are output to
-    console)
-  - `begin`, `end` are inclusive date range boundaries in ISO format (yyyy-mm-dd)
-  - `latitude`, `longitude` are target coordinates in EPSG:4326 coordinate
-    reference system (decimal degrees WGS84)
+- `STORE` is the same as for downloading
+- `PATH` is a path to write results to (by default, results are output to
+  console)
+- `begin`, `end` are inclusive date range boundaries in ISO format (yyyy-mm-dd)
+- `latitude`, `longitude` are target coordinates in EPSG:4326 coordinate
+  reference system (decimal degrees WGS84)
 
 Use `--precision` to choose the number of decimal places in CSV values.
 
@@ -476,15 +476,15 @@ atomic multi-object transaction on S3.
 `correction train SOURCE` trains all seven models by default. Use `--only` to
 select one model for training, application or automatic correction after download.
 
-| Model | Station column | Output | Unit |
-|---|---|---|---|
-| temp | temperature | TMP_corr | °C |
-| precip | precipitation | PRATE_corr | mm/day |
-| tmin | Tmin_C | TMIN_corr | °C |
-| tmax | Tmax_C | TMAX_corr | °C |
-| wind | wind_spd_ms | WIND_corr | m/s at 10 m |
-| rh | rh_pct | RH_corr | % |
-| dpt | dewpoint_C | DPT_corr | °C |
+| Model  | Station column | Output     | Unit        |
+| ------ | -------------- | ---------- | ----------- |
+| temp   | temperature    | TMP_corr   | °C          |
+| precip | precipitation  | PRATE_corr | mm/day      |
+| tmin   | Tmin_C         | TMIN_corr  | °C          |
+| tmax   | Tmax_C         | TMAX_corr  | °C          |
+| wind   | wind_spd_ms    | WIND_corr  | m/s at 10 m |
+| rh     | rh_pct         | RH_corr    | %           |
+| dpt    | dewpoint_C     | DPT_corr   | °C          |
 
 Each source has its own set of models. Before pairing observations with
 reanalysis data, check that station dates refer to the same UTC daily window.
@@ -542,12 +542,12 @@ without building a common intermediate DEM. Both preparation commands require
 an explicit `--dem-source`.
 The source options shared by both preparation commands are:
 
-| Option | Default |
-| --- | --- |
-| `--dem-source` | Required |
-| `--dem-elevation` | `elevation` |
-| `--dem-x` | `x` |
-| `--dem-y` | `y` |
+| Option               | Default                                 |
+| -------------------- | --------------------------------------- |
+| `--dem-source`       | Required                                |
+| `--dem-elevation`    | `elevation`                             |
+| `--dem-x`            | `x`                                     |
+| `--dem-y`            | `y`                                     |
 | `--dem-headers-file` | None; JSON file of HTTP request headers |
 
 Pass a local Zarr path, an S3 URI or an HTTP(S) Zarr URL. Specify the variable and coordinate
@@ -717,6 +717,32 @@ Helm update job, which runs `correction apply` after the download. The group's
 `TMP_corr`/`PRATE_corr` for forecast days only when it equals the root `updated`
 marker; until the correction is rebuilt, forecast days have NaN corrected values.
 
+### Training on CPU
+
+`correction train` accepts two independent controls. Both default to `auto`.
+
+- `--threads N` sets the number of threads per XGBoost model and the OpenMP
+  thread limit for the five seasonal models. Automatic selection uses up to
+  eight physical cores as reported by joblib, subject to detected CPU limits.
+- `--jobs N` allows up to N concurrent station folds for temperature and
+  precipitation. The default runs one fold at a time to limit peak memory.
+  With automatic threads, concurrent folds divide the available CPU budget,
+  with a minimum of one thread and a maximum of eight per fold. Explicit
+  thread counts take precedence. Choose the product of jobs and threads
+  with the host's CPU and memory limits in mind.
+
+The final fits and the seasonal models run sequentially. `--cv-folds 0` skips
+station cross-validation. Neither option changes the thread settings stored
+for XGBoost inference. For example, to run two folds with four threads each:
+
+```sh
+weatheasy correction train era5 --only temp --store ./era5.zarr \
+    --stations ./stations.parquet --threads 4 --jobs 2
+```
+
+See [CPU training benchmarks](docs/training-cpu.md) for measurements and
+reproduction commands.
+
 ### Correction quality report
 
 Training also writes a quality report: `<source>/quality_report.json` for each
@@ -846,7 +872,6 @@ export AWS_ENDPOINT_URL_S3=http://127.0.0.1:9000
 export AWS_ACCESS_KEY_ID=minioadmin
 export AWS_SECRET_ACCESS_KEY=minioadmin
 ```
-
 
 ### EMDNA station interpolation
 

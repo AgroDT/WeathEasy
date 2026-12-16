@@ -18,6 +18,7 @@ if TYPE_CHECKING:
         ['--help'],
         ['--version'],
         ['correction', 'prepare-dem', '--help'],
+        ['correction', 'train', 'era5', '--help'],
         ['list-vars'],
     ],
 )
@@ -403,6 +404,29 @@ def test_prepare_stations_parquet_and_overwrite(tmp_path: Path, monkeypatch: pyt
     pd.testing.assert_frame_equal(pd.read_parquet(output), expected)
 
 
+@pytest.mark.parametrize('flag', ['--jobs', '--threads'])
+@pytest.mark.parametrize('value', ['0', '-1', '1.5', 'many'])
+def test_training_rejects_invalid_cpu_counts(flag: str, value: str, capsys: pytest.CaptureFixture):
+    from weatheasy._cli import main
+
+    with pytest.raises(SystemExit) as exc:
+        main(
+            [
+                'correction',
+                'train',
+                'cfs2',
+                '--store',
+                'data',
+                '--stations',
+                'obs.parquet',
+                flag,
+                value,
+            ]
+        )
+    assert exc.value.code == 2
+    assert f"argument {flag}: expected 'auto' or a positive integer" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize('action', ['train', 'apply'])
 @pytest.mark.parametrize('remote_weather', [True, False])
 def test_correction_cli_preserves_s3_uri_and_reuses_filesystem(  # noqa: PLR0915
@@ -487,6 +511,8 @@ def test_correction_cli_preserves_s3_uri_and_reuses_filesystem(  # noqa: PLR0915
     ):
         assert only is None
         assert cv_folds == 5
+        assert _periods['threads'] == 3
+        assert _periods['jobs'] == 2
         assert str(coastline) == 'coastline.geojson'
         assert stations.to_dict('records') == [
             {
@@ -529,6 +555,7 @@ def test_correction_cli_preserves_s3_uri_and_reuses_filesystem(  # noqa: PLR0915
         arguments.extend(
             ['--stations', 's3://observations/stations.parquet', '--coastline', 'coastline.geojson']
         )
+        arguments.extend(['--threads', '3', '--jobs', '2'])
     cli.main(arguments)
     assert len(received) == 1
     root, terrain, artifacts = received[0]
