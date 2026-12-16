@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import date
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 import joblib
@@ -14,10 +16,12 @@ import xarray as xr
 from sklearn.ensemble import HistGradientBoostingRegressor
 
 from .climatology import ModelArtifacts, write_manifest
-from weatheasy.storage import StorageError, open_dataset, select_point
+from weatheasy.storage import StorageError, open_dataset, point_indices
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
     from zarr import Group
 
     from .sources import Source
@@ -44,10 +48,14 @@ MODEL_PARAMS = {
 }
 
 
-def features(raw: np.ndarray, days: np.ndarray) -> np.ndarray:
+def _season(days: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     ordinal = (days.astype('datetime64[D]') - days.astype('datetime64[Y]')).astype(int)
     phase = 2 * np.pi * ordinal / 365.25
-    return np.column_stack((raw, np.sin(phase), np.cos(phase)))
+    return np.sin(phase), np.cos(phase)
+
+
+def features(raw: np.ndarray, days: np.ndarray) -> np.ndarray:
+    return np.column_stack((raw, *_season(days)))
 
 
 def bound(field: str, values: np.ndarray) -> np.ndarray:
@@ -69,43 +77,104 @@ def model_predict(
     return result
 
 
-def _sample(ds: xr.Dataset, field: str, obs: pd.DataFrame) -> pd.DataFrame:
-    axes = ds.coords.to_dataset()
-    positions = {}
-    for point in obs[['lat', 'lon']].drop_duplicates().to_numpy(dtype=float):
-        try:
-            cell = select_point(axes, latitude=point[0], longitude=point[1])
-        except StorageError:
-            continue
-        positions[tuple(point)] = (float(cell.latitude.item()), float(cell.longitude.item()))
+class _TrainingRows:
+    """Shared station coordinates and calendar, with one cached field ordering."""
 
-    stamps = pd.Index(ds.time.to_numpy().astype('datetime64[D]'))
-    available = obs['date'].isin(stamps)
-    obs = obs.loc[available].copy()
-    obs['cell'] = pd.Series(
-        [positions.get(p) for p in obs[['lat', 'lon']].itertuples(index=False, name=None)],
-        index=obs.index,
-        dtype=object,
-    )
-    obs = obs.loc[obs['cell'].notna()].sort_values('date').copy()
-    samples = []
-    for _, block in obs.groupby(obs['date'].dt.to_period('M')):
-        lat, lon = zip(*block['cell'], strict=True)
-        sampled = (
-            ds[field]
-            .sel(
-                time=xr.DataArray(block['date'].to_numpy(), dims='sample'),
-                latitude=xr.DataArray(list(lat), dims='sample'),
-                longitude=xr.DataArray(list(lon), dims='sample'),
-            )
-            .to_numpy()
+    def __init__(self, rows: pd.DataFrame, fields: Sequence[str], begin: date, end: date) -> None:
+        required = ['station_id', 'date', 'lat', 'lon']
+        targets = [TARGETS[field][0] for field in fields]
+        obs = rows[[*required, *targets]].dropna(subset=required).dropna(subset=targets, how='all')
+        dates = pd.to_datetime(obs['date'], utc=True).dt.tz_localize(None).dt.normalize()
+        keep = dates.between(pd.Timestamp(begin), pd.Timestamp(end))
+        obs = obs.loc[keep].reset_index(drop=True)
+        obs['date'] = dates.loc[keep].array
+        self.duplicates = obs.duplicated(['station_id', 'date'], keep=False).to_numpy()
+        sites = obs.groupby(['lat', 'lon'], sort=False)
+        self.sites = sites.size().index.to_frame(index=False).to_numpy(dtype=float)
+        self.site = np.asarray(sites.ngroup(), dtype=np.intp)
+        self.obs = obs.drop(columns=['lat', 'lon'])
+        day, calendar = pd.factorize(obs['date'], sort=True)
+        self.day = day
+        self.calendar = pd.DatetimeIndex(calendar)
+        self.season = _season(self.calendar.to_numpy())
+        self.month = self.calendar.month.to_numpy()
+        self._mask: np.ndarray | None = None
+        self._order = np.empty(0, dtype=np.intp)
+        self._blocks: list[slice] = []
+
+    def valid_rows(self, target: str) -> np.ndarray:
+        valid = pd.Series(np.isfinite(self.obs[target])).to_numpy(
+            dtype=bool, na_value=False, copy=True
         )
-        samples.append(block.assign(raw=sampled))
-    if not samples:
-        msg = f'{field}: no station observations overlap the source grid and dates'
-        raise ValueError(msg)
-    paired = pd.concat(samples, ignore_index=True)
-    return paired.loc[np.isfinite(paired['raw'])].copy()
+        if (
+            self.duplicates.any()
+            and self.obs.loc[self.duplicates & valid].duplicated(['station_id', 'date']).any()
+        ):
+            msg = f'{target}: duplicate station/date observations'
+            raise ValueError(msg)
+        return valid
+
+    def blocks(self, valid: np.ndarray) -> tuple[np.ndarray, list[slice]]:
+        # Sorting equal dates is unstable: a different validity mask needs its own sort.
+        if self._mask is None or not np.array_equal(valid, self._mask):
+            self._order = self.obs.loc[valid, 'date'].sort_values().index.to_numpy()
+            months = self.calendar.to_numpy().astype('datetime64[M]')
+            starts = np.flatnonzero(months[1:] != months[:-1]) + 1
+            cuts = np.searchsorted(self.day[self._order], starts)
+            bounds = np.r_[0, cuts, len(self._order)]
+            self._blocks = [slice(a, b) for a, b in pairwise(bounds) if a < b]
+            self._mask = valid
+        return self._order, self._blocks
+
+    def matrix(self, frame: pd.DataFrame) -> np.ndarray:
+        day = frame['_day'].to_numpy()
+        return np.column_stack((frame['raw'].to_numpy(), *(part[day] for part in self.season)))
+
+
+class _TrainingGrid:
+    """Index the stations and dates separately for each source grid, including CFSv2 RH."""
+
+    def __init__(self, ds: xr.Dataset, rows: _TrainingRows) -> None:
+        self.ds = ds
+        lats, lons = ds.latitude.to_numpy(), ds.longitude.to_numpy()
+        self.cells = np.full((len(rows.sites), 2), -1, dtype=np.intp)
+        for i, (lat, lon) in enumerate(rows.sites):
+            try:
+                self.cells[i] = point_indices(lats, lons, latitude=lat, longitude=lon)
+            except StorageError:
+                continue
+        stamps = pd.Index(ds.time.to_numpy().astype('datetime64[D]'))
+        self.time = stamps.get_indexer(rows.calendar)
+
+    def sample(self, rows: _TrainingRows, field: str, valid: np.ndarray) -> pd.DataFrame:
+        valid &= (self.time >= 0)[rows.day]
+        valid &= (self.cells[:, 0] >= 0)[rows.site]
+        order, blocks = rows.blocks(valid)
+        if not blocks:
+            msg = f'{field}: no station observations overlap the source grid and dates'
+            raise ValueError(msg)
+        variable = self.ds[field]
+        raw = np.empty(len(order), dtype=variable.dtype)
+        for part in blocks:
+            block = order[part]
+            lat, lon = self.cells[rows.site[block]].T
+            raw[part] = variable.isel(
+                time=xr.DataArray(self.time[rows.day[block]], dims='sample'),
+                latitude=xr.DataArray(lat, dims='sample'),
+                longitude=xr.DataArray(lon, dims='sample'),
+            ).to_numpy()
+        finite = np.isfinite(raw)
+        index = order[finite]
+        target = TARGETS[field][0]
+        paired = (
+            rows.obs[['station_id', 'date', target]]
+            .iloc[index]
+            .rename(columns={target: 'observed'})
+        )
+        paired['_day'] = rows.day[index]
+        paired['month'] = rows.month[rows.day[index]]
+        paired['raw'] = raw[finite]
+        return paired
 
 
 def _metrics(frame: pd.DataFrame, column: str) -> dict:
@@ -142,30 +211,60 @@ def train_field(
     train: tuple[date, date] = TRAIN,
     test: tuple[date, date] = TEST,
 ) -> dict:
-    target, unit = TARGETS[field]
-    required = ['station_id', 'date', 'lat', 'lon', target]
-    obs = station_rows[required].rename(columns={target: 'observed'}).dropna().copy()
-    obs['date'] = pd.to_datetime(obs['date'], utc=True).dt.tz_localize(None).dt.normalize()
-    obs = obs.loc[obs['date'].between(pd.Timestamp(train[0]), pd.Timestamp(test[1]))]
-    obs = obs.loc[np.isfinite(obs['observed'])]
-    if obs.duplicated(['station_id', 'date']).any():
-        msg = f'{target}: duplicate station/date observations'
-        raise ValueError(msg)
-    with open_dataset(root.store, source.path(root)) as raw:
-        ds = source.subset(raw)
-        paired = _sample(ds, field, obs)
+    return dict(
+        train_fields(source, root, artifacts, station_rows, [field], train=train, test=test)
+    )[field]
+
+
+def train_fields(
+    source: Source,
+    root: Group,
+    artifacts: FileStore,
+    station_rows: pd.DataFrame,
+    fields: Sequence[str],
+    *,
+    train: tuple[date, date] = TRAIN,
+    test: tuple[date, date] = TEST,
+) -> Iterator[tuple[str, dict]]:
+    """Share observation and grid preparation while fitting one field at a time."""
+    if not fields:
+        return
+    rows = _TrainingRows(station_rows, fields, train[0], test[1])
+    grids: dict[str, _TrainingGrid] = {}
+    with ExitStack() as stack:
+        for field in fields:
+            current = source.for_field(field)
+            valid = rows.valid_rows(TARGETS[field][0])
+            path = current.path(root)
+            if path not in grids:
+                raw = stack.enter_context(open_dataset(root.store, path))
+                grids[path] = _TrainingGrid(current.subset(raw), rows)
+            paired = grids[path].sample(rows, field, valid)
+            yield field, _fit_field(current, artifacts, rows, paired, field, train=train, test=test)
+            del paired
+
+
+def _fit_field(
+    source: Source,
+    artifacts: FileStore,
+    rows: _TrainingRows,
+    paired: pd.DataFrame,
+    field: str,
+    *,
+    train: tuple[date, date],
+    test: tuple[date, date],
+) -> dict:
+    unit = TARGETS[field][1]
     fit = paired.loc[paired['date'].between(pd.Timestamp(train[0]), pd.Timestamp(train[1]))].copy()
     check = paired.loc[paired['date'].between(pd.Timestamp(test[0]), pd.Timestamp(test[1]))].copy()
     if fit.empty or check.empty:
         msg = f'{field}: missing training or test pairs in requested periods'
         raise ValueError(msg)
-    fit['month'] = fit['date'].dt.month
-    check['month'] = check['date'].dt.month
     fit['residual'] = fit['observed'] - fit['raw']
     weight = 1 / fit.groupby('station_id')['station_id'].transform('size')
     model = HistGradientBoostingRegressor(**MODEL_PARAMS)
     model.fit(
-        features(fit['raw'].to_numpy(), fit['date'].to_numpy()),
+        rows.matrix(fit),
         fit['residual'],
         sample_weight=weight / weight.mean(),
     )
@@ -175,7 +274,9 @@ def train_field(
     check['monthly'] = bound(
         field, (check['raw'] + check['month'].map(offsets).fillna(global_offset)).to_numpy()
     )
-    check['ml'] = model_predict(model, field, check['raw'].to_numpy(), check['date'].to_numpy())
+    check['ml'] = bound(field, check['raw'].to_numpy() + model.predict(rows.matrix(check))).astype(
+        np.float32
+    )
     report = {method: _metrics(check, method) for method in ('raw', 'monthly', 'ml')}
     accepted = (
         abs(report['ml']['bias']) < abs(report['raw']['bias'])

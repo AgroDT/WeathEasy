@@ -620,10 +620,9 @@ def build_artifacts(
             cv_folds=cv_folds,
         )
 
-    for field in seasonal:
-        metadata = agro.train_field(
-            source.for_field(field), root, artifacts, observations, field, train=train, test=test
-        )
+    for field, metadata in agro.train_fields(
+        source, root, artifacts, observations, seasonal, train=train, test=test
+    ):
         scores = metadata.pop('validation')
         section = field.lower() if metadata['accepted'] else field.lower() + '_candidate'
         quality.update_report(
