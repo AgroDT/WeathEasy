@@ -12,7 +12,13 @@ from anyio import CapacityLimiter, fail_after, to_thread
 
 from .reader import PointReader, PointSelection
 from weatheasy import const
-from weatheasy.error import CFS2Error, CMIP6DateRangeError, ERA5DateRangeError, S3ImportError
+from weatheasy.error import (
+    CFS2Error,
+    CMIP6DateRangeError,
+    CoordsError,
+    ERA5DateRangeError,
+    S3ImportError,
+)
 from weatheasy.query import check_date_range, daily_precipitation
 from weatheasy.storage import get_store
 from weatheasy.web.config import DEFAULT_STORAGE_OPERATION_TIMEOUT, DEFAULT_STORAGE_READ_TIMEOUT
@@ -131,29 +137,85 @@ class WeatherRepository(ABC):
         altitude: float | None = None,
         gdd_base: float | None = None,
     ) -> dict:
-        from weatheasy.agro_summary import point_summary  # noqa: PLC0415
+        from weatheasy.agro_summary import summarize_point, summary_days  # noqa: PLC0415
 
-        coords = query['coords']
-        check_date_range(query['begin'], query['end'])
+        begin, end = query['begin'], query['end']
+        check_date_range(begin, end)
         try:
             with fail_after(self.read_timeout):
                 async with self.read_limiter:
-                    return await to_thread.run_sync(
-                        lambda: point_summary(
-                            self._reader.store,
-                            source,
-                            query['begin'],
-                            query['end'],
-                            latitude=coords.latitude,
-                            longitude=coords.longitude,
-                            corrected=corrected,
-                            altitude=altitude,
-                            gdd_base=gdd_base,
-                        ),
-                        abandon_on_cancel=True,
+                    series, corrected_fields = await self._agro_series(
+                        source, query, corrected=corrected
                     )
+                return await to_thread.run_sync(
+                    lambda: summarize_point(
+                        source,
+                        summary_days(begin, end),
+                        series,
+                        corrected_fields,
+                        latitude=query['coords'].latitude,
+                        altitude=altitude,
+                        gdd_base=gdd_base,
+                    ),
+                    limiter=self.read_limiter,
+                )
         except TimeoutError as exc:
             raise StorageReadTimeoutError from exc
+
+    async def _agro_series(
+        self, source: str, query: DataQuery, *, corrected: bool
+    ) -> tuple[dict[str, np.ndarray], set[str]]:
+        from weatheasy.agro_summary import METRICS, paths  # noqa: PLC0415
+
+        raw_groups: dict[str, list[str]] = {}
+        for field in METRICS:
+            raw_path, _ = paths(source, field)
+            raw_groups.setdefault(raw_path, []).append(field)
+
+        raw_selections = []
+        corrections: dict[str, list[str]] = {}
+        for path, fields in raw_groups.items():
+            group = await self._reader.group(path)
+            selection = await self._reader.prepare(
+                group, query['coords'], fields, allow_missing=True
+            )
+            raw_selections.append(selection)
+            if corrected:
+                for array in selection.arrays:
+                    _, correction = paths(source, array.basename)
+                    if correction:
+                        corrections.setdefault(correction, []).append(array.basename + '_corr')
+
+        series: dict[str, np.ndarray] = {}
+        for path, fields in corrections.items():
+            selection = await self._agro_correction(path, fields, query)
+            if selection is not None:
+                series.update(await selection.read_named(query['begin'], query['end']))
+
+        corrected_fields = set(series)
+        for selection in raw_selections:
+            selection.arrays = [
+                array for array in selection.arrays if array.basename not in corrected_fields
+            ]
+            if selection.arrays:
+                series.update(await selection.read_named(query['begin'], query['end']))
+        return series, corrected_fields
+
+    async def _agro_correction(
+        self, path: str, fields: list[str], query: DataQuery
+    ) -> PointSelection | None:
+        from weatheasy.agro_summary import check_correction  # noqa: PLC0415
+
+        try:
+            group = await self._reader.group(path)
+        except FileNotFoundError:
+            return None
+        check_correction(path, group.attrs.get('source_changed_from'))
+        try:
+            return await self._reader.prepare(group, query['coords'], fields, allow_missing=True)
+        except CoordsError:
+            # A regional correction may cover only part of the raw grid.
+            return None
 
     async def stream(
         self, query: DataQuery, *, batch_days: int = 64

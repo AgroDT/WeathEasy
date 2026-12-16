@@ -238,10 +238,10 @@ def train_field(
         'sklearn_version': sklearn.__version__,
     }
     directory = artifacts.child(source, 'agro')
-    filename = f'{field}.joblib' if artifact['accepted'] else f'{field}.candidate.joblib'
-    with directory.write_atomic(filename) as stream:
+    stem = field if artifact['accepted'] else f'{field}.candidate'
+    with directory.write_atomic(f'{stem}.joblib') as stream:
         joblib.dump(artifact, stream)
-    with directory.write_atomic(f'{field}.json') as stream:
+    with directory.write_atomic(f'{stem}.json') as stream:
         metadata = {k: v for k, v in artifact.items() if k != 'model'}
         stream.write(json.dumps(metadata, indent=2, allow_nan=False).encode())
     return metadata

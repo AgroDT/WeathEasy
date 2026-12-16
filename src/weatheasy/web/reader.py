@@ -10,6 +10,7 @@ from anyio import fail_after
 from rasterio.coords import BoundingBox
 from xarray.coding.times import decode_cf_datetime
 from zarr.api.asynchronous import open_group
+from zarr.errors import ArrayNotFoundError
 
 from weatheasy.error import CoordsError
 from weatheasy.storage import DIMS, SCHEMA, StorageError, point_indices
@@ -66,6 +67,7 @@ class PointReader:
         variables: Sequence[str],
         *,
         times: NDArray[np.datetime64] | None = None,
+        allow_missing: bool = False,
     ) -> PointSelection:
         times = await self.times(group) if times is None else times
         axes = []
@@ -87,7 +89,12 @@ class PointReader:
             raise CoordsError(coords, bbox) from exc
         arrays = []
         for name in variables:
-            array = await self.wait(group.get_array(name))
+            try:
+                array = await self.wait(group.get_array(name))
+            except ArrayNotFoundError:
+                if allow_missing:
+                    continue
+                raise
             if array.metadata.dimension_names != DIMS or array.shape != (
                 len(times),
                 len(latitudes),
@@ -110,11 +117,14 @@ class PointSelection:
     arrays: list[AsyncArray]
 
     async def read(self, first: date, last: date) -> NDArray[np.float32]:
+        return await self._read(first, last, np.float32)
+
+    async def _read[T: np.floating](self, first: date, last: date, dtype: type[T]) -> NDArray[T]:
         dates = np.arange(np.datetime64(first), np.datetime64(last) + np.timedelta64(1, 'D'))
         indices = np.searchsorted(self.times, dates)
         matched = indices < len(self.times)
         matched[matched] &= self.times[indices[matched]] == dates[matched]
-        result = np.full((len(self.arrays), len(dates)), np.nan, np.float32)
+        result = np.full((len(self.arrays), len(dates)), np.nan, dtype)
         if matched.any():
             for row, array in enumerate(self.arrays):
                 values = await self.reader.wait(
@@ -122,5 +132,13 @@ class PointSelection:
                         (indices[matched], self.latitude, self.longitude)
                     )
                 )
-                result[row, matched] = np.asarray(values, dtype=np.float32)
+                result[row, matched] = np.asarray(values, dtype=dtype)
         return result
+
+    async def read_named(self, first: date, last: date) -> dict[str, np.ndarray]:
+        """Key summary series by the underlying weather variable."""
+        values = await self._read(first, last, np.float64)
+        return {
+            array.basename.removesuffix('_corr'): values[index]
+            for index, array in enumerate(self.arrays)
+        }

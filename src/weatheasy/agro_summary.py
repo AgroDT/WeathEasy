@@ -42,33 +42,53 @@ METRICS = {
 }
 
 
-def paths(source: str, field: str) -> tuple[str, str]:
-    if source == 'era5':
-        return 'daily', f'agro_correction/{field}'
-    raw = 'reanalysis/pgb' if field == 'RH' else 'reanalysis/flx'
-    return raw, f'reanalysis/agro_correction/{field}'
+def paths(source: str, field: str) -> tuple[str, str | None]:
+    prefix = '' if source == 'era5' else 'reanalysis/'
+    raw = 'daily' if source == 'era5' else prefix + ('pgb' if field == 'RH' else 'flx')
+    if field in ('TMP', 'PRATE'):
+        return raw, prefix + 'correction'
+    if field in MODEL_FIELDS:
+        return raw, f'{prefix}agro_correction/{field}'
+    return raw, None
 
 
-def _open_pair(stack: ExitStack, store: Store, source: str, field: str, *, use_corrected: bool):
-    raw_path, corrected_path = paths(source, field)
-    raw = stack.enter_context(open_dataset(store, raw_path))
-    if field not in raw:
-        return None, None
-    corrected = None
-    if use_corrected:
-        if field in ('TMP', 'PRATE'):
-            corrected_path = 'correction' if source == 'era5' else 'reanalysis/correction'
-        if field in (*MODEL_FIELDS, 'TMP', 'PRATE') and group_exists(store, corrected_path):
-            attrs = group_attrs(store, corrected_path)
-            if attrs.get('source_changed_from'):
-                msg = f'{corrected_path}: stored correction is awaiting a rebuild'
-                raise ValueError(msg)
-            view = stack.enter_context(open_dataset(store, corrected_path))
-            corrected = view.get(field + '_corr')
-    return raw, corrected
+def check_correction(path: str, changed: object) -> None:
+    if changed:
+        msg = f'{path}: stored correction is awaiting a rebuild'
+        raise ValueError(msg)
 
 
-def _days(begin: date, end: date) -> np.ndarray:
+class _Datasets(ExitStack):
+    """Keep each dataset open once for the duration of a summary."""
+
+    def __init__(self, store: Store, source: str) -> None:
+        super().__init__()
+        self.store = store
+        self.source = source
+        self.raw: dict[str, xr.Dataset] = {}
+        self.corrections: dict[str, xr.Dataset | None] = {}
+
+    def pair(self, field: str, *, use_corrected: bool = True):
+        raw_path, corrected_path = paths(self.source, field)
+        if raw_path not in self.raw:
+            self.raw[raw_path] = self.enter_context(open_dataset(self.store, raw_path))
+        raw = self.raw[raw_path]
+        if field not in raw:
+            return None, None
+        if not use_corrected or corrected_path is None:
+            return raw, None
+        if corrected_path not in self.corrections:
+            view = None
+            if group_exists(self.store, corrected_path):
+                attrs = group_attrs(self.store, corrected_path)
+                check_correction(corrected_path, attrs.get('source_changed_from'))
+                view = self.enter_context(open_dataset(self.store, corrected_path))
+            self.corrections[corrected_path] = view
+        view = self.corrections[corrected_path]
+        return raw, view.get(field + '_corr') if view is not None else None
+
+
+def summary_days(begin: date, end: date) -> np.ndarray:
     if begin > end:
         msg = 'begin must not follow end'
         raise ValueError(msg)
@@ -169,34 +189,61 @@ def point_summary(
     altitude: float | None = None,
     gdd_base: float | None = None,
 ) -> dict:
-    days = _days(begin, end)
-    values = {}
-    provenance = {}
-    selected_series = {}
-    with ExitStack() as stack:
-        for field, names in METRICS.items():
-            raw, corrected_field = _open_pair(stack, store, source, field, use_corrected=corrected)
+    days = summary_days(begin, end)
+    series = {}
+    corrected_fields = set()
+    with _Datasets(store, source) as datasets:
+        for field in METRICS:
+            raw, corrected_field = datasets.pair(field, use_corrected=corrected)
             if raw is None:
-                values.update(dict.fromkeys(names))
-                provenance[field] = 'unavailable'
                 continue
             selected, indexers, used_correction = _select_series(
                 raw, field, corrected_field, latitude=latitude, longitude=longitude
             )
-            data = _series(selected, days, **indexers)
-            selected_series[field] = data
-            if field == 'PRATE' and used_correction:
-                # The existing corrected precipitation field is already mm/day.
-                data /= 86400 if source == 'era5' else 21600
-            latent = _series(raw['LHTFL'], days, **indexers) if field == 'PEVPR' else None
-            result = _metric(field, data, source, latent=latent)
-            values.update(
-                {key: float(value) if np.isfinite(value) else None for key, value in result.items()}
-            )
-            provenance[field] = {
-                'source': 'corrected' if used_correction else 'original',
-                'days': int(np.isfinite(data).sum()),
-            }
+            series[field] = _series(selected, days, **indexers)
+            if used_correction:
+                corrected_fields.add(field)
+    return summarize_point(
+        source,
+        days,
+        series,
+        corrected_fields,
+        latitude=latitude,
+        altitude=altitude,
+        gdd_base=gdd_base,
+    )
+
+
+def summarize_point(
+    source: str,
+    days: np.ndarray,
+    selected_series: dict[str, np.ndarray],
+    corrected_fields: set[str],
+    *,
+    latitude: float,
+    altitude: float | None,
+    gdd_base: float | None,
+) -> dict:
+    values = {}
+    provenance = {}
+    for field, names in METRICS.items():
+        if field not in selected_series:
+            values.update(dict.fromkeys(names))
+            provenance[field] = 'unavailable'
+            continue
+        data = selected_series[field]
+        used_correction = field in corrected_fields
+        if field == 'PRATE' and used_correction:
+            # The existing corrected precipitation field is already mm/day.
+            data = data / (86400 if source == 'era5' else 21600)
+        result = _metric(field, data, source, latent=selected_series.get('LHTFL'))
+        values.update(
+            {key: float(value) if np.isfinite(value) else None for key, value in result.items()}
+        )
+        provenance[field] = {
+            'source': 'corrected' if used_correction else 'original',
+            'days': int(np.isfinite(data).sum()),
+        }
     doy = (days - days.astype('datetime64[Y]')).astype(int) + 1
     ra = extraterrestrial_radiation(latitude, doy)
     values['RA_SUM_MJ_M2'] = float(ra.sum())
@@ -277,13 +324,13 @@ def compare_russia(  # noqa: C901
     if np.datetime64(end) + np.timedelta64(1, 'D') != np.datetime64(anniversary):
         msg = 'Comparison must cover exactly 20 calendar years, inclusive'
         raise ValueError(msg)
-    days = _days(begin, end)
+    days = summary_days(begin, end)
     shapes = _geojson(boundary)
     result = {}
     grids = {}
-    for field, names in METRICS.items():
-        with ExitStack() as stack:
-            raw, corrected = _open_pair(stack, store, source, field, use_corrected=True)
+    with _Datasets(store, source) as stack:
+        for field, names in METRICS.items():
+            raw, corrected = stack.pair(field)
             if raw is None:
                 result.update({name: {'status': 'unavailable'} for name in names})
                 continue
@@ -330,7 +377,7 @@ def compare_russia(  # noqa: C901
                     area,
                     status='corrected' if corrected is not None else 'original_only',
                 )
-    result.update(_compound_period(store, source, days, shapes, dem=dem, gdd_base=gdd_base))
+        result.update(_compound_period(stack, days, shapes, dem=dem, gdd_base=gdd_base))
     return {
         'source': source,
         'begin': str(begin),
@@ -341,8 +388,7 @@ def compare_russia(  # noqa: C901
 
 
 def _compound_period(  # noqa: C901
-    store: Store,
-    source: str,
+    stack: _Datasets,
     days: np.ndarray,
     shapes: list[dict],
     *,
@@ -357,60 +403,60 @@ def _compound_period(  # noqa: C901
     if not requested:
         return {}
 
-    with ExitStack() as stack:
-        inputs = {}
-        for field in sorted(set().union(*requested.values())):
-            raw, corrected = _open_pair(stack, store, source, field, use_corrected=True)
-            inputs[field] = (raw[field] if raw is not None else None, corrected)
-        grid = inputs['TMIN'][0]
-        if grid is None:
-            return {name: {'status': 'unavailable'} for name in requested}
-        lats, lons = grid.latitude.to_numpy(), grid.longitude.to_numpy()
-        mask = _national_mask(lats, lons, shapes)
-        area = np.outer(
-            np.diff(np.sin(np.deg2rad(np.clip(_edges(lats), -90, 90)))),
-            np.diff(np.deg2rad(_edges(lons))),
+    source = stack.source
+    inputs = {}
+    for field in sorted(set().union(*requested.values())):
+        raw, corrected = stack.pair(field)
+        inputs[field] = (raw[field] if raw is not None else None, corrected)
+    grid = inputs['TMIN'][0]
+    if grid is None:
+        return {name: {'status': 'unavailable'} for name in requested}
+    lats, lons = grid.latitude.to_numpy(), grid.longitude.to_numpy()
+    mask = _national_mask(lats, lons, shapes)
+    area = np.outer(
+        np.diff(np.sin(np.deg2rad(np.clip(_edges(lats), -90, 90)))),
+        np.diff(np.deg2rad(_edges(lons))),
+    )
+    elevation = None
+    if dem is not None:
+        dem_ds = stack.enter_context(
+            xr.open_zarr(dem, consolidated=False, chunks=None, decode_coords='all')
         )
-        elevation = None
-        if dem is not None:
-            dem_ds = stack.enter_context(
-                xr.open_zarr(dem, consolidated=False, chunks=None, decode_coords='all')
-            )
-            if dem_ds.attrs.get('build_status', 'complete') != 'complete':
-                msg = 'National ET0 requires a completed prepared DEM'
-                raise ValueError(msg)
-            elevation = dem_ds['elevation']
+        if dem_ds.attrs.get('build_status', 'complete') != 'complete':
+            msg = 'National ET0 requires a completed prepared DEM'
+            raise ValueError(msg)
+        elevation = dem_ds['elevation']
 
-        totals = {name: np.zeros(6) for name in requested}
-        active = {
-            name: fields
-            for name, fields in requested.items()
-            if all(inputs[field][0] is not None for field in fields)
-        }
-        for row in range(0, len(lats), 8):
-            for col in range(0, len(lons), 8):
-                slice_ = (slice(row, row + 8), slice(col, col + 8))
-                inside = mask[slice_]
-                if not inside.any() or not active:
-                    continue
-                coordinates = {'latitude': lats[slice_[0]], 'longitude': lons[slice_[1]]}
-                heights = (
-                    elevation.reindex(**coordinates, method='nearest', tolerance=1e-4).to_numpy()
-                    if elevation is not None
-                    else None
+    totals = {name: np.zeros(6) for name in requested}
+    active = {
+        name: fields
+        for name, fields in requested.items()
+        if all(inputs[field][0] is not None for field in fields)
+    }
+    for row in range(0, len(lats), 8):
+        for col in range(0, len(lons), 8):
+            slice_ = (slice(row, row + 8), slice(col, col + 8))
+            inside = mask[slice_]
+            if not inside.any() or not active:
+                continue
+            coordinates = {'latitude': lats[slice_[0]], 'longitude': lons[slice_[1]]}
+            heights = (
+                elevation.reindex(**coordinates, method='nearest', tolerance=1e-4).to_numpy()
+                if elevation is not None
+                else None
+            )
+            for name, fields in active.items():
+                before, after = _compute_compound_tiles(
+                    name,
+                    fields,
+                    inputs,
+                    days,
+                    coordinates,
+                    source,
+                    heights=heights,
+                    gdd_base=gdd_base,
                 )
-                for name, fields in active.items():
-                    before, after = _compute_compound_tiles(
-                        name,
-                        fields,
-                        inputs,
-                        days,
-                        coordinates,
-                        source,
-                        heights=heights,
-                        gdd_base=gdd_base,
-                    )
-                    totals[name] += _weighted_delta(before, after, inside, area[slice_])
+                totals[name] += _weighted_delta(before, after, inside, area[slice_])
     return {
         name: _area_entry(
             totals[name],
