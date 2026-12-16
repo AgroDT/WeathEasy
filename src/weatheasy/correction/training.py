@@ -56,7 +56,10 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 
 _TERRAIN_COLS = ('elevation', 'slope_we', 'slope_sn')
-_IDW_BATCH = 100_000
+# Budget for pairwise temporaries, including the coordinate deltas, longitude
+# scaling, hypotenuse and a spare array. Always fit at least one target row.
+_IDW_WORK_BYTES = 128 * 1024**2
+_IDW_BYTES_PER_PAIR = 5 * np.dtype(np.float64).itemsize
 _IDW_MIN_STATIONS = 3
 CV_FOLDS = 5
 _XGB_PARAMS = {
@@ -331,59 +334,93 @@ def idw_seasonal(
     lons: NDArray,
 ) -> dict[int, NDArray[np.float32]]:
     """Inverse-distance interpolate a per-station-month value onto the source grid."""
-    station_month = _station_month(dataset, column)
-    lat_grid, lon_grid = np.meshgrid(lats, lons, indexing='ij')
-    target = np.column_stack([lat_grid.ravel(), lon_grid.ravel()])
-    result: dict[int, NDArray[np.float32]] = {}
-    for month in range(1, 13):
-        month_data = station_month[station_month['month'] == month]
-        if len(month_data) < _IDW_MIN_STATIONS:
-            result[month] = np.zeros((len(lats), len(lons)), np.float32)
-            continue
-        result[month] = _idw(month_data, target).reshape(len(lats), len(lons))
-    return result
+    return _idw_seasonal(dataset, [column], lats, lons)[column]
+
+
+def _idw_seasonal(
+    dataset: pd.DataFrame, columns: list[str], lats: NDArray, lons: NDArray
+) -> dict[str, dict[int, NDArray[np.float32]]]:
+    shape = (len(lats), len(lons))
+    grid = np.empty((*shape, 2), dtype=np.result_type(lats, lons))
+    grid[:, :, 0] = lats[:, None]
+    grid[:, :, 1] = lons[None, :]
+    fields: dict[int, NDArray[np.float32]] = {}
+    for src, monthly in _idw_groups(dataset, columns):
+        fields.update(_idw(src, monthly, grid.reshape(-1, 2)))
+    return {
+        column: {
+            month: fields[month][i].reshape(shape)
+            if month in fields
+            else np.zeros(shape, np.float32)
+            for month in range(1, 13)
+        }
+        for i, column in enumerate(columns)
+    }
 
 
 def idw_points(dataset: pd.DataFrame, column: str, points: pd.DataFrame) -> NDArray[np.float32]:
-    """Interpolate a per-station-month value of ``dataset`` to each row of ``points``.
+    """Interpolate from training stations only, as in :func:`idw_seasonal`."""
+    return _idw_points(dataset, [column], points)[column]
 
-    Matches :func:`idw_seasonal` sampled at the points, so held-out stations get
-    the seasonal features inference would give them, not their own means.
-    """
-    station_month = _station_month(dataset, column)
+
+def _idw_points(
+    dataset: pd.DataFrame, columns: list[str], points: pd.DataFrame
+) -> dict[str, NDArray[np.float32]]:
     keys = points[['lat', 'lon', 'month']].drop_duplicates()
-    values = np.zeros(len(keys), np.float32)
+    values = np.zeros((len(keys), len(columns)), np.float32)
     months = keys['month'].to_numpy()
-    for month in np.unique(months):
-        month_data = station_month[station_month['month'] == month]
-        if len(month_data) < _IDW_MIN_STATIONS:
+    for src, monthly in _idw_groups(dataset, columns):
+        rows = np.flatnonzero(np.isin(months, list(monthly)))
+        if not len(rows):
             continue
-        rows = months == month
-        values[rows] = _idw(month_data, keys.loc[rows, ['lat', 'lon']].to_numpy(np.float64))
-    keyed = keys.assign(_value=values)
-    merged = points[['lat', 'lon', 'month']].merge(keyed, on=['lat', 'lon', 'month'], how='left')
-    return merged['_value'].to_numpy(np.float32)
+        coords = keys[['lat', 'lon']].iloc[rows].to_numpy(np.float64)
+        target, inverse = np.unique(coords, axis=0, return_inverse=True)
+        for month, field in _idw(src, monthly, target).items():
+            selected = months[rows] == month
+            values[rows[selected]] = field[:, inverse.ravel()[selected]].T
+    keys[columns] = values
+    merged = points[['lat', 'lon', 'month']].merge(keys, on=['lat', 'lon', 'month'], how='left')
+    return {column: merged[column].to_numpy(np.float32) for column in columns}
 
 
-def _station_month(dataset: pd.DataFrame, column: str) -> pd.DataFrame:
-    return (
+type _MonthlyValues = dict[int, NDArray[np.float32]]
+
+
+def _idw_groups(
+    dataset: pd.DataFrame, columns: list[str]
+) -> Iterator[tuple[NDArray, _MonthlyValues]]:
+    """Only reuse weights when station coordinates and their reduction order match."""
+    station_month = (
         dataset.groupby(['station_id', 'month'])
-        .agg(lat=('lat', 'first'), lon=('lon', 'first'), value=(column, 'mean'))
+        .agg({'lat': 'first', 'lon': 'first', **dict.fromkeys(columns, 'mean')})
         .reset_index()
     )
+    groups: dict[bytes, tuple[NDArray, _MonthlyValues]] = {}
+    for month, data in station_month.groupby('month'):
+        if len(data) < _IDW_MIN_STATIONS:
+            continue
+        src = data[['lat', 'lon']].to_numpy()
+        _, monthly = groups.setdefault(src.tobytes(), (src, {}))
+        monthly[cast('int', month)] = data[columns].to_numpy(np.float32).T
+    yield from groups.values()
 
 
-def _idw(month_data: pd.DataFrame, target: NDArray) -> NDArray[np.float32]:
-    src = month_data[['lat', 'lon']].to_numpy()
-    vals = month_data['value'].to_numpy().astype(np.float32)
-    interp = np.empty(len(target), np.float32)
-    for s in range(0, len(target), _IDW_BATCH):
-        e = min(s + _IDW_BATCH, len(target))
-        dist = np.maximum(features.point_distances_km(target[s:e], src), 0.1)
+def _idw(src: NDArray, monthly: _MonthlyValues, target: NDArray) -> _MonthlyValues:
+    batch = max(1, _IDW_WORK_BYTES // (_IDW_BYTES_PER_PAIR * len(src)))
+    fields = {
+        month: np.empty((len(values), len(target)), np.float32) for month, values in monthly.items()
+    }
+    for start in range(0, len(target), batch):
+        block = slice(start, start + batch)
+        dist = np.maximum(features.point_distances_km(target[block], src), 0.1)
         weight = 1.0 / dist**2
+        del dist
         weight /= weight.sum(axis=1, keepdims=True)
-        interp[s:e] = (weight * vals[None, :]).sum(axis=1)
-    return interp
+        for month, values in monthly.items():
+            for i, vals in enumerate(values):
+                fields[month][i, block] = (weight * vals).sum(axis=1)
+        del weight
+    return fields
 
 
 # ── Precipitation training ──────────────────────────────────────────────────
@@ -415,8 +452,9 @@ def build_precip_artifacts(
     fallback_threshold = _tune_threshold(fallback_clf, fallback)
 
     lats, lons = climate.lats, climate.lons
-    log_ratio = idw_seasonal(dataset, 'era5_seasonal_log_ratio', lats, lons)
-    wet_bias = idw_seasonal(dataset, 'precip_wet_bias', lats, lons)
+    fields = _idw_seasonal(dataset, _PRECIP_SEASONAL, lats, lons)
+    log_ratio = fields['era5_seasonal_log_ratio']
+    wet_bias = fields['precip_wet_bias']
     log_dist_coast = coastline.log_distances(lats[:, None], lons[None, :])
     train_coords = dataset[['lat', 'lon']].drop_duplicates().to_numpy().astype(np.float32)
 
@@ -648,8 +686,8 @@ def cross_validate_precip(dataset: pd.DataFrame, folds: int) -> tuple[pd.DataFra
         count += 1
         train = dataset.iloc[train_idx]
         test = dataset.iloc[test_idx].copy()
-        for column in _PRECIP_SEASONAL:
-            test[column] = idw_points(train, column, test)
+        for column, values in _idw_points(train, _PRECIP_SEASONAL, test).items():
+            test[column] = values
         clf, reg = _train_two_stage(train)
         fallback = train.copy()
         fallback[_PRECIP_SEASONAL] = np.float32(0.0)

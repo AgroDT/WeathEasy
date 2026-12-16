@@ -738,6 +738,59 @@ def test_longitude_scale_changes_hybrid_distance_and_idw_weights():
     assert seasonal[1][0, 0] == pytest.approx(10 / 2.25)  # 1:1:1/4 inverse-square weights
 
 
+@pytest.mark.parametrize('batch_rows', [1, 2])
+def test_idw_reuses_only_matching_ordered_station_geometry(
+    monkeypatch: pytest.MonkeyPatch, batch_rows: int
+):
+    # At (0, 0) and (0, 2) the relative weights are 9:9:1 and 1:9:9.
+    # March swaps the outer stations. April lacks a third station.
+    frame = pd.DataFrame(
+        {
+            'station_id': [1, 2, 3] * 3 + [1, 2],
+            'month': [1] * 3 + [2] * 3 + [3] * 3 + [4] * 2,
+            'lat': 0.0,
+            'lon': [-1.0, 1.0, 3.0] * 2 + [3.0, 1.0, -1.0, -1.0, 1.0],
+            'ratio': [19, 0, 0, 38, 0, 0, 19, 0, 0, 19, 0],
+            'wet': [0, 0, 38, 0, 0, 57, 0, 0, 38, 0, 19],
+        }
+    )
+    distances = features.point_distances_km
+    calls = []
+
+    def record(target: np.ndarray, reference: np.ndarray):
+        calls.append((len(target), len(reference)))
+        return distances(target, reference)
+
+    monkeypatch.setattr(features, 'point_distances_km', record)
+    monkeypatch.setattr(training, '_IDW_WORK_BYTES', batch_rows * 3 * training._IDW_BYTES_PER_PAIR)
+    expected_calls = [(batch_rows, 3)] * (4 // batch_rows)
+    fields = training._idw_seasonal(frame, ['ratio', 'wet'], np.array([0.0]), np.array([0.0, 2.0]))
+    assert calls == expected_calls
+    for name, expected in {
+        'ratio': [[9, 1], [18, 2], [1, 9], [0, 0]],
+        'wet': [[2, 18], [3, 27], [18, 2], [0, 0]],
+    }.items():
+        actual = np.vstack([fields[name][month] for month in range(1, 5)])
+        np.testing.assert_array_equal(actual, np.array(expected, np.float32), strict=True)
+
+    calls.clear()
+    points = pd.DataFrame(
+        {
+            'month': [2, 1, 3, 4, 1, 2, 3, 2],
+            'lat': 0.0,
+            'lon': [2.0, 0.0, 2.0, 0.0, 2.0, 0.0, 0.0, 2.0],
+        }
+    )
+    values = training._idw_points(frame, ['ratio', 'wet'], points)
+    assert calls == expected_calls
+    np.testing.assert_array_equal(
+        values['ratio'], np.array([2, 9, 9, 0, 1, 18, 1, 2], np.float32), strict=True
+    )
+    np.testing.assert_array_equal(
+        values['wet'], np.array([27, 2, 2, 0, 18, 3, 18, 27], np.float32), strict=True
+    )
+
+
 def test_separate_training_and_apply_commands(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, coastline_path: Path
 ):
