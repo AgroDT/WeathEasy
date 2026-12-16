@@ -619,8 +619,9 @@ Existing users must prepare source-specific terrain, enrich their stations and
 retrain models because the terrain features have changed.
 
 Use `weatheasy correction --help` to list preparation, training, and application
-commands. Each subcommand has its own help, for example
-`weatheasy correction prepare-dem --help`. Argument defaults are included in
+commands. Use `weatheasy correction train --help` to list sources and
+`weatheasy correction train cfs2 --help` to see options for CFSv2. The same
+pattern applies to `prepare-dem` and `apply`. Argument defaults are included in
 command help automatically. Application date bounds (`--begin` and `--end`)
 are inclusive; omitting them processes all pending committed weather days.
 

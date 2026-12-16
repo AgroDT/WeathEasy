@@ -7,8 +7,13 @@ import logging
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser, _SubParsersAction
 from datetime import date
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from weatheasy import const
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 try:
@@ -220,6 +225,24 @@ def _dem_source(parser: ArgumentParser) -> None:
     )
 
 
+def _correction_sources(parser: ArgumentParser, *, bbox: bool) -> Iterator[ArgumentParser]:
+    sources = parser.add_subparsers(dest='source', required=True)
+    for source, label in (('cfs2', 'CFSv2'), ('era5', 'ERA5')):
+        sub = sources.add_parser(
+            source,
+            help=f'use {label} weather data',
+            description=parser.description,
+            formatter_class=ArgumentDefaultsHelpFormatter,
+        )
+        _store(sub, required=True)
+        if bbox:
+            if source == 'cfs2':
+                _correction_bbox(sub)
+            else:
+                sub.set_defaults(bbox=None)
+        yield sub
+
+
 def _add_correction(groups: _SubParsersAction[ArgumentParser]) -> None:
     correction = groups.add_parser(
         'correction',
@@ -240,14 +263,11 @@ def _add_correction(groups: _SubParsersAction[ArgumentParser]) -> None:
         formatter_class=ArgumentDefaultsHelpFormatter,
     )
     prepare.set_defaults(handler='correction_prepare_dem')
-    prepare.add_argument(
-        'source', choices=('cfs2', 'era5'), help='weather source whose correction grid is used'
-    )
-    _store(prepare, required=True)
-    prepare.add_argument('--output', '-o', required=True, help='terrain Zarr path or s3:// URI')
-    _dem_source(prepare)
-    _correction_bbox(prepare)
-    prepare.add_argument('--overwrite', action='store_true', help='replace an existing output')
+    for sub in _correction_sources(prepare, bbox=True):
+        sub.add_argument('--output', '-o', required=True, help='terrain Zarr path or s3:// URI')
+        _dem_source(sub)
+        sub.add_argument('--overwrite', action='store_true', help='replace an existing output')
+
     stations = actions.add_parser(
         'prepare-stations',
         help='add native DEM features to station observations',
@@ -268,82 +288,71 @@ def _add_correction(groups: _SubParsersAction[ArgumentParser]) -> None:
     )
     _dem_source(stations)
     stations.add_argument('--overwrite', action='store_true', help='replace an existing output')
-    for action in ('train', 'apply'):
-        sub = actions.add_parser(
-            action,
-            help=(
-                'train temperature and precipitation correction models'
-                if action == 'train'
-                else 'append corrected temperature and precipitation to the weather store'
-            ),
-            description=(
-                'Train correction models from prepared weather and station '
-                'observations enriched by prepare-stations.'
-                if action == 'train'
-                else (
-                    'Apply trained models with terrain from prepare-dem and write '
-                    'corrected fields to the weather store. Resume after the last '
-                    'corrected day.'
-                )
-            ),
-            formatter_class=ArgumentDefaultsHelpFormatter,
-        )
-        sub.set_defaults(handler=f'correction_{action}')
-        sub.add_argument('source', choices=('cfs2', 'era5'), help='weather source to correct')
-        _store(sub, required=True)
+
+    train = actions.add_parser(
+        'train',
+        help='train temperature and precipitation correction models',
+        description=(
+            'Train correction models from prepared weather and station '
+            'observations enriched by prepare-stations.'
+        ),
+    )
+    train.set_defaults(handler='correction_train')
+    for sub in _correction_sources(train, bbox=True):
         sub.add_argument(
-            '--artifacts',
-            default='artifacts',
-            help=(
-                'output model directory or s3:// URI'
-                if action == 'train'
-                else 'trained model directory or s3:// URI'
-            ),
+            '--artifacts', default='artifacts', help='output model directory or s3:// URI'
         )
-        if action == 'train':
-            _correction_bbox(sub)
-            sub.add_argument('--dem', help='prepared terrain Zarr for forecast quality report')
-            sub.add_argument(
-                '--coastline',
-                type=Path,
-                help='local WGS 84 coastline GeoJSON, required for precipitation training',
-            )
-            sub.add_argument(
-                '--stations',
-                required=True,
-                help='station Parquet with prepared terrain features, local path or s3:// URI',
-            )
-            sub.add_argument(
-                '--only',
-                choices=('temp', 'precip'),
-                help='train only the selected model; omitted trains both',
-            )
-            sub.add_argument(
-                '--cv-folds',
-                type=int,
-                default=5,
-                help='station-grouped folds for the quality report; 0 skips the scores',
-            )
-        else:
-            sub.add_argument(
-                '--dem',
-                required=True,
-                help='terrain from prepare-dem for this weather source, Zarr path or s3:// URI',
-            )
-            sub.add_argument(
-                '--begin',
-                type=date.fromisoformat,
-                help=(
-                    'first date, inclusive (YYYY-MM-DD); omitted starts from the first pending day'
-                ),
-            )
-            sub.add_argument(
-                '--end',
-                type=date.fromisoformat,
-                help=(
-                    'last date, inclusive (YYYY-MM-DD); omitted includes all committed weather days'
-                ),
-            )
+        sub.add_argument('--dem', help='prepared terrain Zarr for forecast quality report')
+        sub.add_argument(
+            '--coastline',
+            type=Path,
+            help='local WGS 84 coastline GeoJSON, required for precipitation training',
+        )
+        sub.add_argument(
+            '--stations',
+            required=True,
+            help='station Parquet with prepared terrain features, local path or s3:// URI',
+        )
+        sub.add_argument(
+            '--only',
+            choices=('temp', 'precip'),
+            help='train only the selected model; omitted trains both',
+        )
+        sub.add_argument(
+            '--cv-folds',
+            type=int,
+            default=5,
+            help='station-grouped folds for the quality report; 0 skips the scores',
+        )
+
+    apply = actions.add_parser(
+        'apply',
+        help='append corrected temperature and precipitation to the weather store',
+        description=(
+            'Apply trained models with terrain from prepare-dem and write '
+            'corrected fields to the weather store. Resume after the last corrected day.'
+        ),
+    )
+    apply.set_defaults(handler='correction_apply')
+    for sub in _correction_sources(apply, bbox=False):
+        sub.add_argument(
+            '--artifacts', default='artifacts', help='trained model directory or s3:// URI'
+        )
+        sub.add_argument(
+            '--dem',
+            required=True,
+            help='terrain from prepare-dem for this weather source, Zarr path or s3:// URI',
+        )
+        sub.add_argument(
+            '--begin',
+            type=date.fromisoformat,
+            help=('first date, inclusive (YYYY-MM-DD); omitted starts from the first pending day'),
+        )
+        sub.add_argument(
+            '--end',
+            type=date.fromisoformat,
+            help=('last date, inclusive (YYYY-MM-DD); omitted includes all committed weather days'),
+        )
 
 
 def _add_emdna(groups: _SubParsersAction[ArgumentParser]) -> None:
