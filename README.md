@@ -136,7 +136,7 @@ servers, and (possibly) star positions.
 
 | Command | Required extra for local data |
 | --- | --- |
-| `query`, `list-vars`, `download cmip6` | Base package |
+| `query`, `list-vars`, `download cmip6`, `agro point`, `agro compare` | Base package |
 | `download cfs2`, `download era5` | `prepare` |
 | `correction train`, `correction apply`, `correction prepare-dem`, `correction prepare-stations` | `correction` |
 | `download cfs2 --artifacts ...`, `download era5 --artifacts ...` | `prepare` and `correction` |
@@ -482,17 +482,45 @@ select one model for training, application or automatic correction after downloa
 | precip | precipitation | PRATE_corr | mm/day |
 | tmin | Tmin_C | TMIN_corr | °C |
 | tmax | Tmax_C | TMAX_corr | °C |
-| wind | wind_spd_ms | WIND_corr | m/s |
+| wind | wind_spd_ms | WIND_corr | m/s at 10 m |
 | rh | rh_pct | RH_corr | % |
 | dpt | dewpoint_C | DPT_corr | °C |
 
-Each model needs its source field in the prepared archive. CFSv2 RH uses
-the PGB grid. Other CFSv2 models use FLX. ERA5 uses the daily grid.
-The five seasonal models use the raw daily value and day of year. Set
-`--train-begin`, `--train-end`, `--test-begin`, `--test-end` to override their
-inclusive training (2000–2019) and validation (2020–2025) periods. Choose
-periods covered by the archive and observations. A candidate needs paired data
-in every year, lower absolute bias and no increase in MAE to be published.
+Each source has its own set of models. Before pairing observations with
+reanalysis data, check that station dates refer to the same UTC daily window.
+For GHCN minimum and maximum temperatures, verify the observation window from
+station metadata before using the reported date.
+
+ERA5-Land uses the daily grid. WeathEasy averages hourly 2 m dew points
+(`DPT`) and the vapour pressures (`EA`) calculated from them. CFSv2 uses the
+PGB grid for relative humidity and FLX for the other six models. For each of
+the four daily FLX samples, WeathEasy computes wind speed from the two wind
+components and derives vapour pressure and dew point from specific humidity,
+using surface pressure as an approximation for pressure at 2 m. It then
+averages the derived values over the day.
+
+### Seasonal model training and validation
+
+The five seasonal models (`tmin`, `tmax`, `wind`, `rh`, `dpt`) train on
+2000–2019 and validate on 2020–2025 by default. Override the inclusive dates
+with `--train-begin`, `--train-end`, `--test-begin` and `--test-end`.
+The CFSv2 downloader starts on 1 April 2011. For a CFSv2-only archive, use
+`--train-begin 2012-01-01` for the first full year. To include 2000–2010,
+prepare a combined CFSR/CFSv2 archive separately in the `cfs2` layout.
+Check field definitions, units, sampling times and grids before combining
+the products.
+
+The model learns the residual (station observation minus reanalysis) using
+gradient boosting. Its inputs are the raw daily value and the sine and cosine
+of the day-of-year angle. Each station has equal total training weight
+regardless of its observation count.
+The JSON quality report compares raw values, a monthly bias correction and the
+model on the same station-days. It reports MAE, RMSE and mean bias overall
+and by month. Publication requires paired data in every training and
+validation year. On the validation set, the model must reduce absolute mean
+bias without increasing MAE relative to the raw data.
+
+### Training and applying models
 
 ```sh
 weatheasy correction train era5 --only wind --store ./era5.zarr \
@@ -505,7 +533,7 @@ its own commit marker and model ID. A changed model rebuilds its field, and
 repaired source dates invalidate the corresponding correction tail.
 Passing `--artifacts` to `download era5` or `download cfs2` runs the same
 application step after ingest. Supply `--dem` whenever temp or precip is selected.
-Use `agro point` and `agro compare` for [agroclimate summaries](docs/agro-weather-ml-training.md).
+Use `agro point` and `agro compare` for [agroclimate summaries](#agroclimate-summaries).
 
 ## Terrain for bias correction
 
@@ -888,6 +916,57 @@ Other units retain their existing source contracts: CMIP6 temperature is K,
 CFS2/ERA5 temperature is °C; CFS2 pressure is Pa, ERA5 pressure is hPa.
 
 ### Agroclimate summaries
+
+Both commands calculate summaries on demand from a prepared `era5` or `cfs2`
+store and print JSON. Dates are inclusive. The store does not retain the results.
+
+#### Point summaries
+
+```sh
+weatheasy agro point era5 --store ./era5.zarr 2020-01-01 2020-12-31 56.9 35.9 \
+    --corrected --altitude 150 --gdd-base 5
+```
+
+Coordinates are latitude followed by longitude in WGS84 degrees. By default,
+the command uses original data. With `--corrected`, it uses available
+corrections at the point. Check `coverage` for each field's source and count
+of valid days, and compare that count with `expected_days`.
+
+The HTTP endpoints `GET /era5/agroclimate` and `GET /cfs2/agroclimate` take
+`lat`, `lon`, `begin` and `end`. Optional query parameters are `corrected`
+(default `false`), `altitude` and `gdd_base`.
+
+Supply elevation in metres above sea level with `--altitude` for mean daily
+FAO-56 reference evapotranspiration (`ET0_AVG`). Supply a base temperature
+in °C with `--gdd-base` for growing degree days (`GDD`). The calculation sums
+`max(0, (TMIN + TMAX) / 2 - base)` over the interval. Crop models may use
+different thermal time calculations.
+
+#### Area-weighted comparison across Russia
+
+```sh
+weatheasy agro compare era5 --store ./era5.zarr 2000-01-01 2019-12-31 \
+    --boundary ./russia.geojson --dem ./era5-terrain.zarr --gdd-base 5
+```
+
+Choose **exactly 20 calendar years** covered by the archive. Supply a WGS84
+GeoJSON boundary with `Polygon` or `MultiPolygon` geometries. Split polygons
+that cross the antimeridian at 180°. For a national result, the source grids
+must cover Russia on both sides of the antimeridian.
+
+The command selects cells whose centres lie inside the boundary. For each
+metric it compares original and corrected summaries over the same period
+and cells, weighting by cell area. It reports both means, the mean, standard
+deviation and RMSE of the differences (corrected minus original), and cell
+counts. Fields without a correction retain their original summary.
+`area_coverage` is the fraction of the polygon area **within the stored grid**
+used in the comparison. A value of 1 can therefore describe a regional store.
+
+Use `--gdd-base` for GDD and `--dem` for ET0. The DEM must be a prepared
+elevation Zarr on the weather grid. For CFSv2 ET0, each FLX cell uses relative
+humidity from the nearest PGB node.
+
+#### Python library
 
 `AgroClimateCalculator` is a separate Python library interface for summarizing an
 already selected daily interval. It reports mean actual evapotranspiration and
