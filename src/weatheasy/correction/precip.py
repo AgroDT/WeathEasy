@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 from . import features
-from .climatology import PRECIP_FILES, Climatology, verify_manifest
+from .climatology import PRECIP_FILES, Climatology, ModelArtifacts
 
 
 if TYPE_CHECKING:
@@ -79,19 +79,19 @@ class PrecipCorrector:
         self.grid_lons: NDArray[np.float32]
 
     def load_artifacts(self) -> PrecipCorrector:
-        verify_manifest(self.dir, PRECIP_FILES)
-        with self.dir.open('log_dist_coast.npy') as stream:
+        artifacts = ModelArtifacts(self.dir, PRECIP_FILES)
+        with artifacts.open('log_dist_coast.npy') as stream:
             self.log_dist_coast = np.load(stream, allow_pickle=False)
-        self.climatology = Climatology.load(self.dir, self.source.model, self.source.precip_var)
-        with self.dir.open('model.joblib') as stream:
+        self.climatology = Climatology.load(artifacts, self.source.model, self.source.precip_var)
+        with artifacts.open('model.joblib') as stream:
             self.clf, self.reg, self.fallback_clf, self.fallback_reg = joblib.load(stream)
-        with self.dir.open('train_coords.npy') as stream:
+        with artifacts.open('train_coords.npy') as stream:
             self.train_coords = np.load(stream, allow_pickle=False)
-        with self.dir.open('lats.npy') as stream:
+        with artifacts.open('lats.npy') as stream:
             self.grid_lats = np.load(stream, allow_pickle=False)
-        with self.dir.open('lons.npy') as stream:
+        with artifacts.open('lons.npy') as stream:
             self.grid_lons = np.load(stream, allow_pickle=False)
-        with self.dir.open('seasonal.npz') as stream, np.load(stream, allow_pickle=False) as data:
+        with artifacts.open('seasonal.npz') as stream, np.load(stream, allow_pickle=False) as data:
             self.threshold = float(data['threshold'])
             self.fallback_threshold = float(data['fallback_threshold'])
             self.seasonal = {
@@ -130,7 +130,7 @@ class PrecipCorrector:
 
         elev, slope_we, slope_sn = features.flat_dem(cast('features.Dem', self.terrain))
         monthly_mean = self.climatology.mean[day.month - 1]
-        wet_fraction = self.climatology.require_wet_fraction()[day.month - 1]
+        wet_fraction = cast('NDArray[np.float32]', self.climatology.wet_fraction)[day.month - 1]
         anomaly = (era5_day - monthly_mean).astype(np.float32)
         # The daily wet fraction still calibrates the day's output count; the
         # model feature below is the frozen cell/month temporal fraction.

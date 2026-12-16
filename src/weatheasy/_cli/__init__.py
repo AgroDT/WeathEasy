@@ -250,7 +250,7 @@ def _only(parser: ArgumentParser) -> None:
 def _add_correction(groups: _SubParsersAction[ArgumentParser]) -> None:
     correction = groups.add_parser(
         'correction',
-        help='prepare terrain, train models, and apply bias correction',
+        help='prepare terrain, train and evaluate models, and apply bias correction',
         description=(
             'Prepare terrain and station features, train source-specific models, and '
             'correct daily weather.'
@@ -305,7 +305,6 @@ def _add_correction(groups: _SubParsersAction[ArgumentParser]) -> None:
         sub.add_argument(
             '--artifacts', default='artifacts', help='output model directory or s3:// URI'
         )
-        sub.add_argument('--dem', help='prepared terrain Zarr for forecast quality report')
         sub.add_argument(
             '--coastline',
             type=Path,
@@ -335,6 +334,32 @@ def _add_correction(groups: _SubParsersAction[ArgumentParser]) -> None:
             default=5,
             help='station-grouped folds for temp and precip; 0 skips the scores',
         )
+
+    evaluate = actions.add_parser(
+        'evaluate',
+        help='compare forecast and reanalysis corrections',
+        description='Update the quality report using published models and the current forecast.',
+    )
+    sources = evaluate.add_subparsers(dest='source', required=True)
+    cfs2 = sources.add_parser(
+        'cfs2',
+        help='check CFSv2 forecast consistency',
+        description=evaluate.description,
+        formatter_class=ArgumentDefaultsHelpFormatter,
+    )
+    cfs2.set_defaults(handler='correction_evaluate')
+    _store(cfs2, required=True)
+    cfs2.add_argument(
+        '--artifacts', default='artifacts', help='model and report directory or s3:// URI'
+    )
+    cfs2.add_argument(
+        '--dem', required=True, help='CFSv2 terrain from prepare-dem, Zarr path or s3:// URI'
+    )
+    cfs2.add_argument(
+        '--only',
+        choices=('temp', 'precip'),
+        help='check one model; omit to check all published temperature and precipitation models',
+    )
 
     apply = actions.add_parser(
         'apply',

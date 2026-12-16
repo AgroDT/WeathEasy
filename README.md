@@ -138,7 +138,7 @@ servers, and (possibly) star positions.
 | --- | --- |
 | `query`, `list-vars`, `download cmip6`, `agro point`, `agro compare` | Base package |
 | `download cfs2`, `download era5` | `prepare` |
-| `correction train`, `correction apply`, `correction prepare-dem`, `correction prepare-stations` | `correction` |
+| `correction train`, `correction evaluate`, `correction apply`, `correction prepare-dem`, `correction prepare-stations` | `correction` |
 | `download cfs2 --artifacts ...`, `download era5 --artifacts ...` | `prepare` and `correction` |
 | `emdna temperature`, `emdna precipitation` | `emdna` |
 
@@ -671,13 +671,13 @@ entire source dataset. Existing outputs require explicit `--overwrite`.
 
 Temperature and precipitation share the prepared terrain from `correction apply --dem`.
 Its grid must match the models. For these two models the station Parquet must
-contain `elevation`, `slope_we` and `slope_sn`. The optional training argument
-`--dem` enables a CFSv2 forecast consistency report.
+contain `elevation`, `slope_we` and `slope_sn`. Training reads these station features
+without opening a terrain grid.
 
-Use `weatheasy correction --help` to list preparation, training, and application
-commands. Use `weatheasy correction train --help` to list sources and
+Use `weatheasy correction --help` to list all correction commands.
+Use `weatheasy correction train --help` to list sources and
 `weatheasy correction train cfs2 --help` to see options for CFSv2. The same
-pattern applies to `prepare-dem` and `apply`. Argument defaults are included in
+pattern applies to `prepare-dem`, `evaluate` and `apply`. Argument defaults are included in
 command help automatically. Application date bounds (`--begin` and `--end`)
 are inclusive; omitting them processes all pending committed weather days.
 
@@ -722,7 +722,7 @@ marker; until the correction is rebuilt, forecast days have NaN corrected values
 Training also writes a quality report: `<source>/quality_report.json` for each
 source and one readable `quality_report.md` at the model directory root, which
 combines every trained source. Retraining one corrector with `--only` replaces only
-its section.
+its section and clears the corresponding forecast check, if present.
 
 - **Temperature and precipitation (ERA5-Land and CFSv2):** station-grouped cross-validation
   (`--cv-folds`, default 5). Each station is scored by models trained without it.
@@ -732,11 +732,21 @@ its section.
   threshold) and the ratio of totals. Cross-validation retrains the models once
   per fold; `--cv-folds 0` skips it.
 - **Seasonal models:** validation by year range, with separate candidate sections.
-- **CFSv2 forecast:** pass `--dem` with the CFS2 terrain from `correction prepare-dem`
-  to training to include this section. Forecast errors are not evaluated, because past forecasts are
-  not kept. For each forecast month, the report compares the mean change the
-  models make to the current forecast (every seventh day) with the change they
-  make to the reanalysis in the same calendar month of the latest year.
+
+Run the CFSv2 forecast consistency check whenever a new forecast is available.
+
+```sh
+weatheasy correction evaluate cfs2 --store ./cfs2.zarr \
+    --dem ./cfs2-terrain.zarr --artifacts ./models
+```
+
+The command updates the JSON and Markdown reports for the published temperature
+and precipitation models. Use `--only temp` or `--only precip` to check one model.
+It reads the terrain from `prepare-dem` and requires no station data or retraining.
+For each forecast month, the report compares the mean change the models make to
+the current forecast (every seventh day) with the change they make to the
+reanalysis in the same calendar month of the latest year. Forecast errors cannot
+be measured here because past forecasts are not kept.
 
 Library training receives enriched station observations as a `pandas.DataFrame`;
 reading the Parquet file belongs to the CLI. Training CLI inputs require

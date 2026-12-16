@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import io
 from dataclasses import dataclass
 from datetime import date
 from typing import TYPE_CHECKING, Any
@@ -15,7 +13,7 @@ import sklearn
 import xarray as xr
 from sklearn.ensemble import HistGradientBoostingRegressor
 
-from .climatology import read_manifest, write_manifest
+from .climatology import ModelArtifacts, write_manifest
 from weatheasy.storage import StorageError, open_dataset, select_point
 
 
@@ -229,14 +227,9 @@ class SeasonalCorrector:
     @classmethod
     def load(cls, source: Source, artifacts: FileStore, field: str) -> SeasonalCorrector:
         directory = artifacts.child(source.name, field.lower())
-        hashes = read_manifest(directory, ('model.joblib',))
-        with directory.open('model.joblib') as stream:
-            payload = stream.read()
-        digest = hashlib.sha256(payload).hexdigest()
-        if digest != hashes['model.joblib']:
-            msg = f'{directory.root}: modified correction model; retrain'
-            raise ValueError(msg)
-        artifact = joblib.load(io.BytesIO(payload))
+        bundle = ModelArtifacts(directory, ('model.joblib',))
+        with bundle.open('model.joblib') as stream:
+            artifact = joblib.load(stream)
         if not artifact['accepted'] or (
             artifact['source'],
             artifact['field'],
@@ -248,7 +241,7 @@ class SeasonalCorrector:
         return cls(
             artifact['model'],
             field,
-            digest,
+            bundle.hashes['model.joblib'],
             source.with_bbox(artifact['bbox']),
         )
 

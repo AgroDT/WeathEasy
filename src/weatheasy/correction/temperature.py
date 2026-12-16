@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 from . import features
-from .climatology import TEMP_FILES, Climatology, verify_manifest
+from .climatology import TEMP_FILES, Climatology, ModelArtifacts
 
 
 if TYPE_CHECKING:
@@ -61,18 +61,18 @@ class TemperatureCorrector:
         self.grid_lons: NDArray[np.float32]
 
     def load_artifacts(self) -> TemperatureCorrector:
-        verify_manifest(self.dir, TEMP_FILES)
-        self.climatology = Climatology.load(self.dir, self.source.model, self.source.temp_var)
-        with self.dir.open('model.joblib') as stream:
+        artifacts = ModelArtifacts(self.dir, TEMP_FILES)
+        self.climatology = Climatology.load(artifacts, self.source.model, self.source.temp_var)
+        with artifacts.open('model.joblib') as stream:
             self.model = joblib.load(stream)
         with (
-            self.dir.open('seasonal_bias_grid.npz') as stream,
+            artifacts.open('seasonal_bias_grid.npz') as stream,
             np.load(stream, allow_pickle=False) as data,
         ):
             self.seasonal_bias = {m: data[f'month_{m}'] for m in range(1, 13)}
-        with self.dir.open('lats.npy') as stream:
+        with artifacts.open('lats.npy') as stream:
             self.grid_lats = np.load(stream, allow_pickle=False)
-        with self.dir.open('lons.npy') as stream:
+        with artifacts.open('lons.npy') as stream:
             self.grid_lons = np.load(stream, allow_pickle=False)
         _LOG.info('Loaded %s temperature artifacts from %s', self.source.name, self.dir.root)
         return self

@@ -1,4 +1,4 @@
-"""Quality report written when correction models are trained.
+"""Quality reports for model training and forecast evaluation.
 
 Reanalysis skill is measured against station observations held out by
 station-grouped cross-validation. The forecast has no matching observations yet,
@@ -126,19 +126,54 @@ def skill(
 # ── Forecast consistency ────────────────────────────────────────────────────
 
 
-def forecast_consistency(
+def evaluate_forecast(
+    forecast: Source,
+    root: zarr.Group,
+    artifacts: FileStore,
+    dem_store: Store,
+    *,
+    only: str | None = None,
+) -> None:
+    """Compare published temperature and precipitation corrections without retraining."""
+    source = forecast.model.name
+    variables = [
+        name
+        for name in ('temp', 'precip')
+        if (only is None or only == name) and artifacts.child(source, name).exists('manifest.json')
+    ]
+    if not variables:
+        msg = f'{source}: no published {only or "temperature or precipitation"} model'
+        raise ValueError(msg)
+    forecast_days = _days(forecast, root)
+    if not len(forecast_days):
+        msg = f'{source}: no forecast available for evaluation'
+        raise ValueError(msg)
+    sampled = np.arange(0, len(forecast_days), _SAMPLE_STEP)
+    reanalysis_days = _days(forecast.model, root)
+    for variable in variables:
+        consistency = _forecast_consistency(
+            forecast,
+            root,
+            artifacts,
+            dem_store,
+            variable,
+            sampled=sampled,
+            reanalysis_days=reanalysis_days,
+        )
+        update_report(artifacts, source, f'forecast_{variable}', consistency)
+
+
+def _forecast_consistency(
     forecast: Source,
     root: zarr.Group,
     artifacts: FileStore,
     dem_store: Store,
     variable: str,
-) -> dict[str, Any] | None:
-    """Mean change the reanalysis models make to the forecast, next to the reanalysis.
-
-    ``variable`` is ``'temp'`` or ``'precip'``. Returns ``None`` without a forecast.
-    """
-    if forecast.group_path not in root:
-        return None
+    *,
+    sampled: NDArray[np.intp],
+    reanalysis_days: NDArray[np.datetime64],
+) -> dict[str, Any]:
+    """Compare the mean model shift on forecast and reanalysis days."""
     model = forecast.model
     if variable == 'temp':
         var = model.temp_var
@@ -177,13 +212,8 @@ def forecast_consistency(
                 )
         return rows
 
-    forecast_days = _days(forecast, root)
-    if not len(forecast_days):
-        return None
-    sampled = np.arange(0, len(forecast_days), _SAMPLE_STEP)
     forecast_rows = corrected_means(forecast, sampled)
     months = sorted({day.month for day, *_ in forecast_rows})
-    reanalysis_days = _days(model, root)
     reanalysis_rows = (
         corrected_means(model, _recent_month_days(reanalysis_days, months))
         if len(reanalysis_days)

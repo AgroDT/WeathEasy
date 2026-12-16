@@ -483,12 +483,10 @@ def test_correction_cli_preserves_s3_uri_and_reuses_filesystem(  # noqa: PLR0915
         only: str | None,
         coastline: Path | None,
         cv_folds: int,
-        dem_store: object,
         **_periods,
     ):
         assert only is None
         assert cv_folds == 5
-        assert dem_store is None
         assert str(coastline) == 'coastline.geojson'
         assert stations.to_dict('records') == [
             {

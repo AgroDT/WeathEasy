@@ -10,8 +10,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections import Counter
-from datetime import date, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import joblib
 import numpy as np
@@ -37,7 +36,6 @@ from .precip import (
     WET_THRESHOLD,
     _predict,
 )
-from .sources import FORECASTS
 from .temperature import CORRECTION_THRESHOLD, FEATURE_COLS
 from weatheasy import const
 from weatheasy.storage import StorageError, open_dataset, select_point
@@ -45,11 +43,11 @@ from weatheasy.storage import StorageError, open_dataset, select_point
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
+    from datetime import date
     from pathlib import Path
 
     import zarr
     from numpy.typing import NDArray
-    from zarr.abc.store import Store
 
     from .sources import Source
     from weatheasy.file_storage import FileStore
@@ -92,8 +90,7 @@ def prepare_stations(observations: pd.DataFrame, value_cols: Sequence[str]) -> p
     stations = stations[keep]
     stations = stations.dropna(subset=keep)
     for col in ('lat', 'lon', *value_cols):
-        if col in stations.columns:
-            stations[col] = stations[col].astype(np.float32)
+        stations[col] = stations[col].astype(np.float32)
     _LOG.info(
         'Loaded %d station-days, %d stations',
         len(stations),
@@ -175,10 +172,7 @@ def sample_reanalysis(
         available_days = set(ds.time.to_numpy().astype('datetime64[D]'))
         chunks = []
         for day, group in stations.groupby('date'):
-            if not isinstance(day, datetime):
-                msg = 'Station dates must be datetimes'
-                raise TypeError(msg)
-            stamp = np.datetime64(day.date())
+            stamp = np.datetime64(cast('pd.Timestamp', day).date())
             if stamp not in available_days:
                 continue
             grid = ds[variable].sel(time=stamp).to_numpy().astype(np.float32)
@@ -215,7 +209,6 @@ def build_temp_artifacts(
     artifacts: FileStore,
     *,
     cv_folds: int = CV_FOLDS,
-    dem_store: Store | None = None,
 ) -> None:
     """Train the temperature corrector for ``source`` and write its artifacts."""
     stations = prepare_stations(observations, ['temperature'])
@@ -223,7 +216,7 @@ def build_temp_artifacts(
     climate = build_climatology(source, root, source.temp_var, 1.0)
     dataset = _temp_features(sampled, climate)
     model = _train_bias_regressor(dataset)
-    lats, lons = source.grid(root)
+    lats, lons = climate.lats, climate.lons
     seasonal = idw_seasonal(dataset, 'era5_seasonal_bias', lats, lons)
 
     out = artifacts.child(source.name, 'temp')
@@ -244,9 +237,7 @@ def build_temp_artifacts(
     _LOG.info('Wrote temperature artifacts for %s to %s', source.name, out.root)
     _report(
         source,
-        root,
         artifacts,
-        dem_store,
         'temp',
         cross_validate_temp(dataset, cv_folds),
         observed='temperature',
@@ -356,7 +347,6 @@ def build_precip_artifacts(
     *,
     coastline: Coastline,
     cv_folds: int = CV_FOLDS,
-    dem_store: Store | None = None,
 ) -> None:
     """Train the two-stage precipitation corrector for ``source`` and write its artifacts."""
     stations = prepare_stations(observations, ['precipitation'])
@@ -404,9 +394,7 @@ def build_precip_artifacts(
     _LOG.info('Wrote precip artifacts for %s to %s', source.name, out.root)
     _report(
         source,
-        root,
         artifacts,
-        dem_store,
         'precip',
         cross_validate_precip(dataset, cv_folds),
         observed='obs_precip',
@@ -491,7 +479,6 @@ def build_artifacts(
     only: str | None = None,
     coastline: Path | None = None,
     cv_folds: int = CV_FOLDS,
-    dem_store: Store | None = None,
     train: tuple[date, date] = agro.TRAIN,
     test: tuple[date, date] = agro.TEST,
 ) -> None:
@@ -518,9 +505,7 @@ def build_artifacts(
             msg = f'{path}: daily source field {field} is absent'
             raise ValueError(msg)
     if only in (None, 'temp'):
-        build_temp_artifacts(
-            source, root, observations, artifacts, cv_folds=cv_folds, dem_store=dem_store
-        )
+        build_temp_artifacts(source, root, observations, artifacts, cv_folds=cv_folds)
     if coast is not None:
         build_precip_artifacts(
             source,
@@ -529,7 +514,6 @@ def build_artifacts(
             artifacts,
             coastline=coast,
             cv_folds=cv_folds,
-            dem_store=dem_store,
         )
 
     for field in seasonal:
@@ -643,17 +627,15 @@ def cross_validate_precip(dataset: pd.DataFrame, folds: int) -> tuple[pd.DataFra
     return frame, count
 
 
-def _report(  # noqa: PLR0917
+def _report(
     source: Source,
-    root: zarr.Group,
     artifacts: FileStore,
-    dem_store: Store | None,
     variable: str,
     validated: tuple[pd.DataFrame, int] | None,
     *,
     observed: str,
 ) -> None:
-    """Write the reanalysis scores and, for a source with a forecast, its shift check."""
+    """Write station cross-validation scores for the reanalysis."""
     if validated is None:
         section: dict[str, Any] = {
             'skipped': 'cross-validation disabled or fewer than two stations',
@@ -670,14 +652,3 @@ def _report(  # noqa: PLR0917
             section['corrected']['rmse'],
         )
     quality.update_report(artifacts, source.name, variable, section)
-    forecast = FORECASTS.get(source.name)
-    if forecast is None or dem_store is None:
-        return
-    try:
-        consistency = quality.forecast_consistency(forecast, root, artifacts, dem_store, variable)
-    except (KeyError, OSError, ValueError, StorageError):
-        # The models are already published; a broken forecast must not fail training.
-        _LOG.exception('%s: forecast consistency check failed', forecast.name)
-        return
-    if consistency is not None:
-        quality.update_report(artifacts, source.name, f'forecast_{variable}', consistency)

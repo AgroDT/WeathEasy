@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -51,25 +52,32 @@ def write_manifest(directory: FileStore, files: tuple[str, ...]) -> None:
         stream.write(json.dumps(manifest, sort_keys=True).encode('utf-8'))
 
 
-def read_manifest(directory: FileStore, files: tuple[str, ...]) -> dict[str, str]:
-    if not directory.exists('manifest.json'):
-        msg = f'{directory.root}: missing correction manifest; retrain'
-        raise ValueError(msg)
-    with directory.open('manifest.json') as stream:
-        manifest = json.load(stream)
-    if manifest.get('schema') != SCHEMA or set(manifest.get('files', {})) != set(files):
-        msg = f'{directory.root}: incompatible correction artifacts; retrain'
-        raise ValueError(msg)
-    return manifest['files']
+class ModelArtifacts:
+    """Check each file against the published manifest before decoding its bytes."""
 
+    def __init__(self, directory: FileStore, files: tuple[str, ...]) -> None:
+        self.directory = directory
+        try:
+            with directory.open('manifest.json') as stream:
+                manifest = json.load(stream)
+        except FileNotFoundError as exc:
+            msg = f'{directory.root}: missing correction manifest; retrain'
+            raise ValueError(msg) from exc
+        if manifest.get('schema') != SCHEMA or set(manifest.get('files', {})) != set(files):
+            msg = f'{directory.root}: incompatible correction artifacts; retrain'
+            raise ValueError(msg)
+        self.hashes: dict[str, str] = manifest['files']
 
-def verify_manifest(directory: FileStore, files: tuple[str, ...]) -> None:
-    hashes = read_manifest(directory, files)
-    if any(
-        not directory.exists(name) or _digest(directory, name) != hashes[name] for name in files
-    ):
-        msg = f'{directory.root}: incomplete or modified correction artifacts; retrain'
-        raise ValueError(msg)
+    def open(self, name: str) -> io.BytesIO:
+        msg = f'{self.directory.root}/{name}: incomplete or modified correction artifacts; retrain'
+        try:
+            with self.directory.open(name) as stream:
+                payload = stream.read()
+        except FileNotFoundError as exc:
+            raise ValueError(msg) from exc
+        if hashlib.sha256(payload).hexdigest() != self.hashes[name]:
+            raise ValueError(msg)
+        return io.BytesIO(payload)
 
 
 @dataclass(frozen=True)
@@ -95,9 +103,9 @@ class Climatology:
             np.savez_compressed(stream, **values)
 
     @classmethod
-    def load(cls, directory: FileStore, source: Source, variable: str) -> Climatology:
+    def load(cls, artifacts: ModelArtifacts, source: Source, variable: str) -> Climatology:
         with (
-            directory.open('climatology.npz') as stream,
+            artifacts.open('climatology.npz') as stream,
             np.load(stream, allow_pickle=False) as data,
         ):
             metadata = json.loads(str(data['metadata']))
@@ -111,7 +119,7 @@ class Climatology:
                 or not isinstance(metadata.get('training_id'), str)
                 or not isinstance(metadata.get('days_sha256'), str)
             ):
-                msg = f'{directory.root}: incompatible correction artifacts; retrain'
+                msg = f'{artifacts.directory.root}: incompatible correction artifacts; retrain'
                 raise ValueError(msg)
             mean = data['mean'].astype(np.float32)
             lats = data['lats'].astype(np.float32)
@@ -119,10 +127,10 @@ class Climatology:
             wet = data['wet_fraction'].astype(np.float32) if 'wet_fraction' in data else None
         shape = (12, len(lats), len(lons))
         if mean.shape != shape or (wet is not None and wet.shape != shape):
-            msg = f'{directory.root}: invalid cell/month climatology shape'
+            msg = f'{artifacts.directory.root}: invalid cell/month climatology shape'
             raise ValueError(msg)
         if variable == source.precip_var and wet is None:
-            msg = f'{directory.root}: missing precipitation wet fraction; retrain'
+            msg = f'{artifacts.directory.root}: missing precipitation wet fraction; retrain'
             raise ValueError(msg)
         return cls(mean, wet, lats, lons, metadata)
 

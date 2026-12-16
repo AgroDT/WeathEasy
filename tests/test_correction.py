@@ -838,7 +838,25 @@ def test_filesystem_model_training_application_and_resume(
     np.testing.assert_allclose(np.expm1(precip.log_dist_coast[:, 0]), 0, atol=0.5)
     assert (np.expm1(precip.log_dist_coast[:, -1]) > 50).all()
     assert precip.climatology.metadata['coastline_sha256'] == coastline_sha256
-    assert apply.correct_store(ERA5, root, fresh, terrain, end=first) == {'temp': 1, 'precip': 1}
+    reads = Counter()
+    original_open = FileStore.open
+
+    def track_open(directory: FileStore, name: str = '', mode: str = 'rb'):
+        reads[directory.root, name] += 1
+        return original_open(directory, name, mode)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FileStore, 'open', track_open)
+        assert apply.correct_store(ERA5, root, fresh, terrain, end=first) == {
+            'temp': 1,
+            'precip': 1,
+        }
+    for model in ('temp', 'precip'):
+        directory = fresh.child('era5', model)
+        with directory.open('manifest.json') as stream:
+            files = json.load(stream)['files']
+        for name in ('manifest.json', *files):
+            assert reads[directory.root, name] == 1
     assert apply.correct_store(ERA5, root, fresh, terrain) == {'temp': 1, 'precip': 1}
     assert apply.correct_store(ERA5, root, fresh, terrain) == {'temp': 0, 'precip': 0}
     with open_dataset(root.store, ERA5.corrected_path(root) + '/TMP') as ds:
@@ -859,7 +877,7 @@ def test_filesystem_model_training_application_and_resume(
 
 @pytest.mark.parametrize('damage', ['missing-manifest', 'missing-file', 'hash', 'schema'])
 def test_manifest_validates_filesystem_bundle(artifact_directory: FileStore, damage: str):
-    from weatheasy.correction.climatology import verify_manifest, write_manifest
+    from weatheasy.correction.climatology import ModelArtifacts, write_manifest
 
     directory = artifact_directory
     directory.fs.makedirs(directory.root, exist_ok=True)
@@ -877,7 +895,9 @@ def test_manifest_validates_filesystem_bundle(artifact_directory: FileStore, dam
             'b.npz': hashlib.sha256(b'second').hexdigest(),
         },
     }
-    verify_manifest(directory, files)
+    bundle = ModelArtifacts(directory, files)
+    assert bundle.open('a.joblib').read() == b'first'
+    assert bundle.open('b.npz').read() == b'second'
     if damage == 'missing-manifest':
         directory.fs.rm(directory.child('manifest.json').root)
         message = 'missing correction manifest'
@@ -894,7 +914,7 @@ def test_manifest_validates_filesystem_bundle(artifact_directory: FileStore, dam
             stream.write(json.dumps(manifest).encode())
         message = 'incompatible correction artifacts'
     with pytest.raises(ValueError, match=message):
-        verify_manifest(directory, files)
+        ModelArtifacts(directory, files).open('b.npz' if damage == 'missing-file' else 'a.joblib')
 
 
 def test_failed_manifest_publication_keeps_previous_manifest(
@@ -923,7 +943,7 @@ def test_failed_manifest_publication_keeps_previous_manifest(
     with directory.open('manifest.json') as stream:
         assert stream.read() == previous
     with pytest.raises(ValueError, match='incomplete or modified correction artifacts'):
-        climatology.verify_manifest(directory, ('model.joblib',))
+        climatology.ModelArtifacts(directory, ('model.joblib',)).open('model.joblib')
 
 
 def test_correction_reads_each_source_chunk_once_across_time_blocks(
@@ -1344,7 +1364,6 @@ def test_training_writes_cross_validated_quality_report(
     assert (precip['folds'], precip['station_days']) == (3, 11)  # One raw cell is missing.
     assert precip['observed_wet_fraction'] == pytest.approx(6 / 11)
     assert {'pod', 'far', 'csi', 'hss', 'total_ratio'} <= set(precip['corrected'])
-    assert 'forecast_temp' not in report  # ERA5 has no forecast.
     markdown = (tmp_path / 'artifacts' / quality.REPORT_MARKDOWN).read_text(encoding='utf-8')
     assert '## ERA5-Land reanalysis: temperature' in markdown
     assert '## ERA5-Land reanalysis: precipitation' in markdown
@@ -1382,18 +1401,47 @@ def test_held_out_station_gets_interpolated_seasonal_features():
     assert values[1] == 0  # Fewer than three stations in February: no seasonal bias.
 
 
-def test_cfs2_training_reports_forecast_shift_next_to_reanalysis(
+def test_evaluate_requires_forecast_before_reading_models_or_terrain(tmp_path: Path):
+    root, _ = raw_store(tmp_path, CFS2)
+    artifacts = get_file_store(tmp_path / 'artifacts')
+    manifest = tmp_path / 'artifacts' / 'cfs2' / 'temp' / 'manifest.json'
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{}')
+    with pytest.raises(ValueError, match='no forecast available'):
+        quality.evaluate_forecast(CFS2_FORECAST, root, artifacts, MemoryStore())
+
+
+def test_cfs2_evaluate_reports_forecast_shift_next_to_reanalysis(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    from weatheasy._cli import main
+
     root, first = raw_store(tmp_path, CFS2)
     forecast_store(root, first + timedelta(days=3), temperature=12.0)
-    terrain = dem_store(tmp_path / 'dem.zarr', *CFS2.grid(root))
+    dem_store(tmp_path / 'dem.zarr', *CFS2.grid(root))
     artifacts = get_file_store(tmp_path / 'artifacts')
     monkeypatch.setitem(training._XGB_PARAMS, 'n_estimators', 8)
-    training.build_artifacts(
-        CFS2, root, station_frame(first), artifacts, only='temp', dem_store=terrain
+    training.build_artifacts(CFS2, root, station_frame(first), artifacts, only='temp')
+    path = tmp_path / 'artifacts' / 'cfs2' / quality.REPORT_JSON
+    trained = json.loads(path.read_text())
+    assert 'forecast_temp' not in trained
+
+    main(
+        [
+            'correction',
+            'evaluate',
+            'cfs2',
+            '--store',
+            str(tmp_path / 'data'),
+            '--artifacts',
+            str(tmp_path / 'artifacts'),
+            '--dem',
+            str(tmp_path / 'dem.zarr'),
+        ],
+        configure_logging=False,
     )
-    report = json.loads((tmp_path / 'artifacts' / 'cfs2' / quality.REPORT_JSON).read_text())
+    report = json.loads(path.read_text())
+    assert report['temp'] == trained['temp']
     forecast = report['forecast_temp']
     assert forecast['issued'] == root.attrs['updated']
     assert forecast['sampled_days'] == 1  # Every seventh of three forecast days.

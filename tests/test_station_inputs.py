@@ -42,7 +42,6 @@ def test_training_reads_required_fields(
     observations.to_parquet(path, index=False, compression='zstd')
     storage = SimpleNamespace(
         group=lambda _: None,
-        store=lambda _: None,
         files=get_file_store,
     )
     monkeypatch.setattr(correction_train, 'Storage', lambda *_: storage)
@@ -57,11 +56,9 @@ def test_training_reads_required_fields(
         only: str | None,
         coastline: Path | None,
         cv_folds: int,
-        dem_store: object,
         **_periods,
     ):
         assert cv_folds == 5
-        assert dem_store is None
         assert coastline == path.with_suffix('.geojson')
         captured.append((stations, only))
 
@@ -80,7 +77,6 @@ def test_training_reads_required_fields(
             test_end=correction_train.agro.TEST[1],
             only=only,
             cv_folds=5,
-            dem=None,
         )
     )
     assert len(captured) == 1

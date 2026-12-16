@@ -9,7 +9,7 @@ from weatheasy.correction.sources import SOURCES
 
 def run(args: Namespace) -> None:
     source = SOURCES[args.source].with_bbox(args.bbox)
-    storage = Storage(args.store, args.artifacts, args.stations, args.dem)
+    storage = Storage(args.store, args.artifacts, args.stations)
     weather = storage.group(args.store)
     artifacts = storage.files(args.artifacts)
     columns = ['station_id', 'lat', 'lon', 'date']
@@ -33,5 +33,4 @@ def run(args: Namespace) -> None:
         test=(args.test_begin, args.test_end),
         coastline=args.coastline,
         cv_folds=args.cv_folds,
-        dem_store=storage.store(args.dem) if args.dem else None,
     )
