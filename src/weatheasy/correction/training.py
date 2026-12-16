@@ -36,6 +36,7 @@ from .precip import (
     WET_THRESHOLD,
     _predict,
 )
+from .sources import DailyGridReader
 from .temperature import CORRECTION_THRESHOLD, FEATURE_COLS
 from weatheasy import const
 from weatheasy.storage import StorageError, open_dataset, select_point
@@ -108,7 +109,7 @@ def sample_reanalysis(
 ) -> pd.DataFrame:
     """Sample the daily reanalysis value at each station-day from the Zarr store.
 
-    Reads one day-slice per date and nearest-neighbour samples stations inside
+    Reads time blocks and nearest-neighbour samples stations inside
     the grid's half-cell bounds. Dates absent from the store are skipped.
     """
     with open_dataset(root.store, source.path(root)) as raw:
@@ -169,13 +170,15 @@ def sample_reanalysis(
             msg = f'No station-days inside the prepared {source.name} grid'
             raise RuntimeError(msg)
         stations = stations.loc[[key in positions for key in station_keys]]
-        available_days = set(ds.time.to_numpy().astype('datetime64[D]'))
+        days = ds.time.to_numpy().astype('datetime64[D]')
+        day_indices = {day: i for i, day in enumerate(days)}
+        reader = DailyGridReader(ds[variable])
         chunks = []
         for day, group in stations.groupby('date'):
             stamp = np.datetime64(cast('pd.Timestamp', day).date())
-            if stamp not in available_days:
+            if stamp not in day_indices:
                 continue
-            grid = ds[variable].sel(time=stamp).to_numpy().astype(np.float32)
+            grid = reader.read(day_indices[stamp]).astype(np.float32)
             indices = [
                 positions[key]
                 for key in group[['station_id', 'lat', 'lon']].itertuples(index=False, name=None)

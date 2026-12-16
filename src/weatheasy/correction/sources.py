@@ -20,6 +20,30 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
 
+# Bound the decoded input buffer to 128 MiB or one grid, whichever is larger.
+_GRID_BUFFER_BYTES = 128 * 1024**2
+
+
+class DailyGridReader:
+    """Cache one block for chronological reads without crossing a Zarr time chunk."""
+
+    def __init__(self, field: xr.DataArray) -> None:
+        self.field = field
+        self.chunk = field.encoding['chunks'][field.get_axis_num('time')]
+        grid_bytes = field.sizes['latitude'] * field.sizes['longitude'] * field.dtype.itemsize
+        self.limit = max(1, _GRID_BUFFER_BYTES // grid_bytes)
+        self.start = 0
+        self.block: NDArray | None = None
+
+    def read(self, index: int) -> NDArray:
+        if self.block is None or not self.start <= index < self.start + len(self.block):
+            stop = min(index + self.limit, (index // self.chunk + 1) * self.chunk)
+            self.block = None  # Release the previous block before loading the next one.
+            self.block = self.field.isel(time=slice(index, stop)).to_numpy()
+            self.start = index
+        return self.block[index - self.start]
+
+
 @dataclass(frozen=True)
 class Source:
     """Raw grid paths and precipitation rate conversion."""

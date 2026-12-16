@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .sources import DailyGridReader
 from weatheasy.storage import open_dataset
 
 
@@ -167,9 +168,10 @@ def build_climatology(
         sums = np.zeros(shape, np.float64)
         counts = np.zeros(shape, np.int32)
         wets = np.zeros(shape, np.int32) if wet_threshold is not None else None
+        reader = DailyGridReader(ds[variable])
         for i, day in enumerate(days):
             month = int(str(day)[5:7]) - 1
-            field = ds[variable].isel(time=i).to_numpy().astype(np.float64) * scale
+            field = reader.read(i).astype(np.float64) * scale
             if wets is not None:
                 field = np.maximum(field, 0)
             finite = np.isfinite(field)

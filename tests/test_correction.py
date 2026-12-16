@@ -946,6 +946,68 @@ def test_failed_manifest_publication_keeps_previous_manifest(
         climatology.ModelArtifacts(directory, ('model.joblib',)).open('model.joblib')
 
 
+def _count_source_reads(monkeypatch: pytest.MonkeyPatch) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    original_get = MemoryStore.get
+    original_get_sync = MemoryStore.get_sync
+
+    def record(key: str) -> None:
+        if key.startswith(('reanalysis/flx/TMP/c/', 'reanalysis/flx/PRATE/c/')):
+            counts[key] += 1
+
+    async def counted_get(self: MemoryStore, key: str, *args, **kwargs):
+        record(key)
+        return await original_get(self, key, *args, **kwargs)
+
+    def counted_get_sync(self: MemoryStore, key: str, *args, **kwargs):
+        record(key)
+        return original_get_sync(self, key, *args, **kwargs)
+
+    # Instrument the class so stores cloned by xarray retain the read counters.
+    monkeypatch.setattr(MemoryStore, 'get', counted_get)
+    monkeypatch.setattr(MemoryStore, 'get_sync', counted_get_sync)
+    return counts
+
+
+@pytest.mark.parametrize(
+    ('buffer_bytes', 'climate_reads'),
+    [pytest.param(None, (1, 1, 1), id='whole-chunks'), pytest.param(32, (2, 2, 1), id='two-grids')],
+)
+def test_training_reads_only_overlapping_time_chunks(
+    monkeypatch: pytest.MonkeyPatch, buffer_bytes: int | None, climate_reads: tuple[int, ...]
+):
+    if buffer_bytes is not None:
+        monkeypatch.setattr('weatheasy.correction.sources._GRID_BUFFER_BYTES', buffer_bytes)
+    store = MemoryStore()
+    dates = np.arange(np.datetime64('2020-01-30'), np.datetime64('2020-02-07'))
+    values = np.full((8, 2, 2), 10, np.float32)
+    values[:, 0, 1] = [-1, 2, 3, 4, np.nan, 6, 7, 8]
+    raw = xr.Dataset(
+        {'PRATE': (('time', 'latitude', 'longitude'), values, {'units': 'kg m-2 s-1'})},
+        coords={'time': dates, 'latitude': [50, 51], 'longitude': [20, 21]},
+    )
+    write_batch(store, CFS2.group_path, prepare_dataset(raw, crs='EPSG:4326'), time_chunk=3)
+    root = zarr.open_group(store, use_consolidated=False)
+    counts = _count_source_reads(monkeypatch)
+    stations = pd.DataFrame(
+        {
+            'station_id': 1,
+            'lat': 50,
+            'lon': 21,
+            'date': pd.to_datetime(['2020-02-06', '2020-01-31', '2020-02-01', '2020-02-08']),
+        }
+    )
+    sampled = training.sample_reanalysis(CFS2, root, stations, 'PRATE', 2)
+    np.testing.assert_array_equal(sampled['reanalysis'], [4, 6, 16])
+    assert counts == {f'reanalysis/flx/PRATE/c/{i}/0/0': 1 for i in (0, 2)}
+
+    counts.clear()
+    climate = build_climatology(CFS2, root, 'PRATE', 2, wet_threshold=8)
+    np.testing.assert_allclose(climate.mean[:2, 0, 1], [2, 11.2])
+    np.testing.assert_allclose(climate.require_wet_fraction()[:2, 0, 1], [0, 0.8])
+    assert counts == {f'reanalysis/flx/PRATE/c/{i}/0/0': n for i, n in enumerate(climate_reads)}
+
+
 def test_correction_reads_each_source_chunk_once_across_time_blocks(
     stubbed_models: Callable, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -972,25 +1034,7 @@ def test_correction_reads_each_source_chunk_once_across_time_blocks(
     write_batch(store, 'reanalysis/flx', prepare_dataset(raw, crs='EPSG:4326'))
     root = zarr.open_group(store, use_consolidated=False)
     stubbed_models(CFS2, root)
-    counts: Counter[str] = Counter()
-    original_get = MemoryStore.get
-    original_get_sync = MemoryStore.get_sync
-
-    def record(key: str) -> None:
-        if key.startswith(('reanalysis/flx/TMP/c/', 'reanalysis/flx/PRATE/c/')):
-            counts[key] += 1
-
-    async def counted_get(self: MemoryStore, key: str, *args, **kwargs):
-        record(key)
-        return await original_get(self, key, *args, **kwargs)
-
-    def counted_get_sync(self: MemoryStore, key: str, *args, **kwargs):
-        record(key)
-        return original_get_sync(self, key, *args, **kwargs)
-
-    # Instrument the class so stores cloned by xarray retain the read counters.
-    monkeypatch.setattr(MemoryStore, 'get', counted_get)
-    monkeypatch.setattr(MemoryStore, 'get_sync', counted_get_sync)
+    counts = _count_source_reads(monkeypatch)
     assert apply.correct_store(
         CFS2, root, get_file_store(tmp_path / 'artifacts'), get_store(tmp_path / 'dem.zarr')
     ) == {'temp': 130, 'precip': 130, 'forecast_temp': 0, 'forecast_precip': 0}
