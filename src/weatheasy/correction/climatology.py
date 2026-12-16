@@ -15,6 +15,7 @@ from weatheasy.storage import open_dataset
 
 
 if TYPE_CHECKING:
+    import xarray as xr
     import zarr
     from numpy.typing import NDArray
 
@@ -161,39 +162,54 @@ def build_climatology(
     """Stream committed raw days, excluding missing cells from every denominator."""
     with open_dataset(root.store, source.path(root)) as raw:
         ds = source.subset(raw)
-        lats = ds.latitude.to_numpy().astype(np.float32)
-        lons = ds.longitude.to_numpy().astype(np.float32)
-        days = ds.time.to_numpy().astype('datetime64[D]')
-        shape = (12, len(lats), len(lons))
-        sums = np.zeros(shape, np.float64)
-        counts = np.zeros(shape, np.int32)
-        wets = np.zeros(shape, np.int32) if wet_threshold is not None else None
+        climate = ClimatologyAccumulator(ds, scale, wet_threshold)
         reader = DailyGridReader(ds[variable])
-        for i, day in enumerate(days):
-            month = int(str(day)[5:7]) - 1
-            field = reader.read(i).astype(np.float64) * scale
-            if wets is not None:
-                field = np.maximum(field, 0)
-            finite = np.isfinite(field)
-            sums[month] += np.where(finite, field, 0)
-            counts[month] += finite
-            if wets is not None and wet_threshold is not None:
-                wets[month] += finite & (field >= wet_threshold)
-    mean = np.full(shape, np.nan, np.float32)
-    np.divide(sums, counts, out=mean, where=counts > 0)
-    wet_fraction = None
-    if wets is not None:
-        wet_fraction = np.full(shape, np.nan, np.float32)
-        np.divide(wets, counts, out=wet_fraction, where=counts > 0)
-    metadata: dict[str, str | int | float] = {
-        'schema': SCHEMA,
-        'source': source.name,
-        'group_path': source.group_path,
-        'variable': variable,
-        'scale': scale,
-        'first_day': str(days[0]),
-        'last_day': str(days[-1]),
-        'day_count': len(days),
-        'days_sha256': hashlib.sha256(days.astype('int64').tobytes()).hexdigest(),
-    }
-    return Climatology(mean, wet_fraction, lats, lons, metadata)
+        for i, day in enumerate(climate.days):
+            climate.add(day, reader.read(i))
+    return climate.finish(source, variable)
+
+
+class ClimatologyAccumulator:
+    """Accumulate raw daily grids in chronological order, optionally alongside sampling."""
+
+    def __init__(self, ds: xr.Dataset, scale: float, wet_threshold: float | None) -> None:
+        self.lats = ds.latitude.to_numpy().astype(np.float32)
+        self.lons = ds.longitude.to_numpy().astype(np.float32)
+        self.days = ds.time.to_numpy().astype('datetime64[D]')
+        self.scale = scale
+        self.wet_threshold = wet_threshold
+        shape = (12, len(self.lats), len(self.lons))
+        self.sums = np.zeros(shape, np.float64)
+        self.counts = np.zeros(shape, np.int32)
+        self.wets = np.zeros(shape, np.int32) if wet_threshold is not None else None
+
+    def add(self, day: np.datetime64, grid: NDArray) -> None:
+        month = int(str(day)[5:7]) - 1
+        field = grid.astype(np.float64) * self.scale
+        if self.wets is not None:
+            field = np.maximum(field, 0)
+        finite = np.isfinite(field)
+        self.sums[month] += np.where(finite, field, 0)
+        self.counts[month] += finite
+        if self.wets is not None and self.wet_threshold is not None:
+            self.wets[month] += finite & (field >= self.wet_threshold)
+
+    def finish(self, source: Source, variable: str) -> Climatology:
+        mean = np.full(self.sums.shape, np.nan, np.float32)
+        np.divide(self.sums, self.counts, out=mean, where=self.counts > 0)
+        wet_fraction = None
+        if self.wets is not None:
+            wet_fraction = np.full(self.sums.shape, np.nan, np.float32)
+            np.divide(self.wets, self.counts, out=wet_fraction, where=self.counts > 0)
+        metadata: dict[str, str | int | float] = {
+            'schema': SCHEMA,
+            'source': source.name,
+            'group_path': source.group_path,
+            'variable': variable,
+            'scale': self.scale,
+            'first_day': str(self.days[0]),
+            'last_day': str(self.days[-1]),
+            'day_count': len(self.days),
+            'days_sha256': hashlib.sha256(self.days.astype('int64').tobytes()).hexdigest(),
+        }
+        return Climatology(mean, wet_fraction, self.lats, self.lons, metadata)

@@ -24,7 +24,7 @@ from .climatology import (
     PRECIP_FILES,
     TEMP_FILES,
     Climatology,
-    build_climatology,
+    ClimatologyAccumulator,
     write_manifest,
 )
 from .coastline import Coastline
@@ -113,72 +113,115 @@ def sample_reanalysis(
     the grid's half-cell bounds. Dates absent from the store are skipped.
     """
     with open_dataset(root.store, source.path(root)) as raw:
+        return _sample_grids(source, source.subset(raw), stations, variable, scale)
+
+
+def _training_inputs(
+    source: Source,
+    root: zarr.Group,
+    stations: pd.DataFrame,
+    variable: str,
+    scale: float,
+    *,
+    wet_threshold: float | None = None,
+) -> tuple[pd.DataFrame, Climatology]:
+    """Sample stations and accumulate the full climatology in one pass."""
+    with open_dataset(root.store, source.path(root)) as raw:
         ds = source.subset(raw)
-        lats, lons = (
-            ds.latitude.to_numpy().astype(np.float32),
-            ds.longitude.to_numpy().astype(np.float32),
-        )
-        coordinates = xr.Dataset(
-            coords={'latitude': lats.astype(np.float64), 'longitude': lons.astype(np.float64)},
-        )
-        station_keys = list(
-            stations[['station_id', 'lat', 'lon']].itertuples(index=False, name=None)
-        )
-        counts = Counter(station_keys)
-        positions: dict[tuple, tuple[int, int]] = {}
-        skipped = 0
-        south = float(lats[0] - (lats[1] - lats[0]) / 2)
-        north = float(lats[-1] + (lats[-1] - lats[-2]) / 2)
-        west = float(lons[0] - (lons[1] - lons[0]) / 2)
-        east = float(lons[-1] + (lons[-1] - lons[-2]) / 2)
-        for key, count in counts.items():
-            station_id, latitude, longitude = key
-            try:
-                point = select_point(
-                    coordinates,
-                    latitude=float(latitude),
-                    longitude=float(longitude),
-                )
-            except StorageError:
-                skipped += count
-                _LOG.warning(
-                    '%s: station %s (lat=%s, lon=%s) outside prepared grid bounds '
-                    'lat=[%.5f, %.5f], lon=[%.5f, %.5f]; skipping %d station-days',
-                    source.name,
-                    station_id,
-                    latitude,
-                    longitude,
-                    south,
-                    north,
-                    west,
-                    east,
-                    count,
-                )
-                continue
-            positions[key] = (
-                int(np.searchsorted(lats, point.latitude.item())),
-                int(np.searchsorted(lons, point.longitude.item())),
+        climate = ClimatologyAccumulator(ds, scale, wet_threshold)
+        sampled = _sample_grids(source, ds, stations, variable, scale, climate=climate)
+    return sampled, climate.finish(source, variable)
+
+
+def _station_positions(
+    source: Source, ds: xr.Dataset, stations: pd.DataFrame
+) -> tuple[pd.DataFrame, dict[tuple, tuple[int, int]], float]:
+    lats, lons = (
+        ds.latitude.to_numpy().astype(np.float32),
+        ds.longitude.to_numpy().astype(np.float32),
+    )
+    coordinates = xr.Dataset(
+        coords={'latitude': lats.astype(np.float64), 'longitude': lons.astype(np.float64)},
+    )
+    station_keys = list(stations[['station_id', 'lat', 'lon']].itertuples(index=False, name=None))
+    counts = Counter(station_keys)
+    positions: dict[tuple, tuple[int, int]] = {}
+    skipped = 0
+    south = float(lats[0] - (lats[1] - lats[0]) / 2)
+    north = float(lats[-1] + (lats[-1] - lats[-2]) / 2)
+    west = float(lons[0] - (lons[1] - lons[0]) / 2)
+    east = float(lons[-1] + (lons[-1] - lons[-2]) / 2)
+    for key, count in counts.items():
+        station_id, latitude, longitude = key
+        try:
+            point = select_point(
+                coordinates,
+                latitude=float(latitude),
+                longitude=float(longitude),
             )
-        _LOG.info(
-            '%s: station coverage: %d inside, %d outside; skipped %d station-days',
-            source.name,
-            len(positions),
-            len(counts) - len(positions),
-            skipped,
+        except StorageError:
+            skipped += count
+            _LOG.warning(
+                '%s: station %s (lat=%s, lon=%s) outside prepared grid bounds '
+                'lat=[%.5f, %.5f], lon=[%.5f, %.5f]; skipping %d station-days',
+                source.name,
+                station_id,
+                latitude,
+                longitude,
+                south,
+                north,
+                west,
+                east,
+                count,
+            )
+            continue
+        positions[key] = (
+            int(np.searchsorted(lats, point.latitude.item())),
+            int(np.searchsorted(lons, point.longitude.item())),
         )
-        if not positions:
-            msg = f'No station-days inside the prepared {source.name} grid'
-            raise RuntimeError(msg)
-        stations = stations.loc[[key in positions for key in station_keys]]
-        days = ds.time.to_numpy().astype('datetime64[D]')
-        day_indices = {day: i for i, day in enumerate(days)}
-        reader = DailyGridReader(ds[variable])
-        chunks = []
-        for day, group in stations.groupby('date'):
-            stamp = np.datetime64(cast('pd.Timestamp', day).date())
-            if stamp not in day_indices:
-                continue
-            grid = reader.read(day_indices[stamp]).astype(np.float32)
+    _LOG.info(
+        '%s: station coverage: %d inside, %d outside; skipped %d station-days',
+        source.name,
+        len(positions),
+        len(counts) - len(positions),
+        skipped,
+    )
+    if not positions:
+        msg = f'No station-days inside the prepared {source.name} grid'
+        raise RuntimeError(msg)
+    stations = stations.loc[[key in positions for key in station_keys]]
+    return stations, positions, west
+
+
+def _sample_grids(
+    source: Source,
+    ds: xr.Dataset,
+    stations: pd.DataFrame,
+    variable: str,
+    scale: float,
+    *,
+    climate: ClimatologyAccumulator | None = None,
+) -> pd.DataFrame:
+    stations, positions, west = _station_positions(source, ds, stations)
+    days = climate.days if climate is not None else ds.time.to_numpy().astype('datetime64[D]')
+    groups = stations.groupby('date')
+    observations: dict[np.datetime64, list[pd.Timestamp]] = {}
+    for key in groups.indices:
+        stamp = cast('pd.Timestamp', key)
+        observations.setdefault(np.datetime64(stamp.date()), []).append(stamp)
+    if observations.keys().isdisjoint(days):
+        msg = 'No station-days overlapped the reanalysis store'
+        raise RuntimeError(msg)
+    reader = DailyGridReader(ds[variable])
+    chunks = []
+    for i, day in enumerate(days):
+        if climate is None and day not in observations:
+            continue
+        raw = reader.read(i)
+        if climate is not None:
+            climate.add(day, raw)
+        for stamp in observations.get(day, []):
+            group = groups.get_group(stamp)
             indices = [
                 positions[key]
                 for key in group[['station_id', 'lat', 'lon']].itertuples(index=False, name=None)
@@ -189,11 +232,13 @@ def sample_reanalysis(
                 out['lon'] = ((out['lon'].astype(np.float64) - west) % 360 + west).astype(
                     np.float32
                 )
-            out['reanalysis'] = (grid[li, lo] * scale).astype(np.float32)
+            values = raw[li, lo].astype(np.float32, copy=False)
+            out['reanalysis'] = (values * scale).astype(np.float32)
             out['_lat_index'] = li
             out['_lon_index'] = lo
             out = out[np.isfinite(out['reanalysis'])]
             chunks.append(out)
+        del raw  # Release the view before the reader switches blocks.
     if not chunks or not any(len(chunk) for chunk in chunks):
         msg = 'No station-days overlapped the reanalysis store'
         raise RuntimeError(msg)
@@ -215,8 +260,7 @@ def build_temp_artifacts(
 ) -> None:
     """Train the temperature corrector for ``source`` and write its artifacts."""
     stations = prepare_stations(observations, ['temperature'])
-    sampled = sample_reanalysis(source, root, stations, source.temp_var, 1.0)
-    climate = build_climatology(source, root, source.temp_var, 1.0)
+    sampled, climate = _training_inputs(source, root, stations, source.temp_var, 1.0)
     dataset = _temp_features(sampled, climate)
     model = _train_bias_regressor(dataset)
     lats, lons = climate.lats, climate.lons
@@ -353,9 +397,8 @@ def build_precip_artifacts(
 ) -> None:
     """Train the two-stage precipitation corrector for ``source`` and write its artifacts."""
     stations = prepare_stations(observations, ['precipitation'])
-    sampled = sample_reanalysis(source, root, stations, source.precip_var, source.precip_to_mm)
-    climate = build_climatology(
-        source, root, source.precip_var, source.precip_to_mm, wet_threshold=WET_THRESHOLD
+    sampled, climate = _training_inputs(
+        source, root, stations, source.precip_var, source.precip_to_mm, wet_threshold=WET_THRESHOLD
     )
     dataset = _precip_features(sampled, climate, coastline)
 

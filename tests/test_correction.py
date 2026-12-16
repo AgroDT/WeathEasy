@@ -1008,6 +1008,70 @@ def test_training_reads_only_overlapping_time_chunks(
     assert counts == {f'reanalysis/flx/PRATE/c/{i}/0/0': n for i, n in enumerate(climate_reads)}
 
 
+def test_training_skips_data_reads_when_station_dates_miss_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    store = MemoryStore()
+    raw = xr.Dataset(
+        {
+            'TMP': (
+                ('time', 'latitude', 'longitude'),
+                np.zeros((2, 2, 2), np.float32),
+                {'units': 'degC'},
+            )
+        },
+        coords={
+            'time': pd.to_datetime(['2020-01-01', '2020-01-04']),
+            'latitude': [50, 51],
+            'longitude': [20, 21],
+        },
+    )
+    write_batch(store, CFS2.group_path, prepare_dataset(raw, crs='EPSG:4326'))
+    root = zarr.open_group(store, use_consolidated=False)
+    counts = _count_source_reads(monkeypatch)
+    stations = station_frame(date(2020, 1, 2), days=2).assign(lat=50, lon=21)
+    with pytest.raises(RuntimeError, match='No station-days overlapped'):
+        training.build_artifacts(CFS2, root, stations, get_file_store(tmp_path), only='temp')
+    assert not counts
+
+
+@pytest.mark.parametrize(('name', 'variable'), [('temp', 'TMP'), ('precip', 'PRATE')])
+def test_training_samples_and_builds_climate_in_one_pass(
+    name: str, variable: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, coastline_path: Path
+):
+    store = MemoryStore()
+    dates = np.arange(np.datetime64('2020-01-30'), np.datetime64('2020-02-07'))
+    values = np.full((8, 2, 2), 10, np.float32)
+    values[:, 0, 1] = [-1, 2, 0, 4, np.nan, 6, 7, 8]
+    units = 'degC'
+    if name == 'precip':
+        values /= CFS2.precip_to_mm
+        units = 'kg m-2 s-1'
+    raw = xr.Dataset(
+        {variable: (('time', 'latitude', 'longitude'), values, {'units': units})},
+        coords={'time': dates, 'latitude': [50, 51], 'longitude': [20, 21]},
+    )
+    write_batch(store, CFS2.group_path, prepare_dataset(raw, crs='EPSG:4326'), time_chunk=3)
+    root = zarr.open_group(store, use_consolidated=False)
+    counts = _count_source_reads(monkeypatch)
+    stations = station_frame(date(2020, 1, 31), days=2).assign(lat=50, lon=21)
+    monkeypatch.setitem(training._XGB_PARAMS, 'n_estimators', 2)
+    training.build_artifacts(
+        CFS2,
+        root,
+        stations,
+        get_file_store(tmp_path),
+        only=name,
+        coastline=coastline_path,
+        cv_folds=0,
+    )
+    with np.load(tmp_path / 'cfs2' / name / 'climatology.npz') as data:
+        np.testing.assert_allclose(data['mean'][:2, 0, 1], [1 if name == 'precip' else 0.5, 5])
+        if name == 'precip':
+            np.testing.assert_allclose(data['wet_fraction'][:2, 0, 1], [0.5, 0.8])
+    assert counts == {f'reanalysis/flx/{variable}/c/{i}/0/0': 1 for i in (0, 1, 2)}
+
+
 def test_correction_reads_each_source_chunk_once_across_time_blocks(
     stubbed_models: Callable, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
