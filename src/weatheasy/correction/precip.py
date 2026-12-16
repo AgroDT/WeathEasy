@@ -49,7 +49,6 @@ _BASE_FEAT = [
 ]
 _SEASONAL_FEAT = ['era5_seasonal_log_ratio', 'precip_wet_bias']
 WET_FEAT = _BASE_FEAT + _SEASONAL_FEAT
-REG_FEAT = WET_FEAT
 
 WET_THRESHOLD = 1.0  # mm/day
 HYBRID_RADIUS_KM = 200.0
@@ -264,10 +263,17 @@ def _build_features(  # noqa: PLR0917
 
 def _predict(feat: pd.DataFrame, clf: Any, reg: Any, threshold: float) -> NDArray[np.float32]:
     """Two-stage prediction: classify wet/dry, then regress amount (mm) on wet cells."""
-    probs = clf.predict_proba(feat[WET_FEAT].astype(np.float32).to_numpy())[:, 1]
-    result = np.zeros(len(feat), np.float32)
+    return _predict_matrix(feat[WET_FEAT].to_numpy(dtype=np.float32), clf, reg, threshold)
+
+
+def _predict_matrix(
+    matrix: NDArray[np.float32], clf: Any, reg: Any, threshold: float
+) -> NDArray[np.float32]:
+    """Predict from a matrix in WET_FEAT order, shared by inference and station CV."""
+    probs = clf.predict_proba(matrix)[:, 1]
+    result = np.zeros(len(matrix), np.float32)
     wet = np.where(probs >= threshold)[0]
     if wet.size:
-        amount = reg.predict(feat.iloc[wet][REG_FEAT].astype(np.float32).to_numpy())
+        amount = reg.predict(matrix[wet])
         result[wet] = np.expm1(np.maximum(amount, 0.0))
     return result

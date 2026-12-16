@@ -1534,6 +1534,95 @@ def station_frame(first: date, days: int = 2, stations: int = 6) -> pd.DataFrame
     return frame
 
 
+def test_precipitation_training_reuses_features_and_restores_seasonal_columns(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    original = np.arange(1, 4 * len(WET_FEAT) + 1, dtype=np.float32).reshape(4, -1)
+    dataset = pd.DataFrame(original.copy(), columns=WET_FEAT).assign(
+        obs_wet=[0, 1, 1, 0], obs_precip_log=[0.0, 1.5, 2.5, 0.0]
+    )
+    matrix = original.copy()
+    fits = []
+    predictions = []
+
+    class Recorder:
+        def fit(self, x: np.ndarray, y: np.ndarray, **_kwargs):
+            fits.append((x.copy(), y.copy()))
+
+        def predict_proba(self, x: np.ndarray):
+            predictions.append(x.copy())
+            # Two observed wet days. The first matching thresholds are 0.26 and 0.51.
+            split = 0.25 if x[0, WET_FEAT.index('precip_wet_bias')] else 0.5
+            probs = np.array([0.125, split, 0.75, 0.875])
+            return np.column_stack((1 - probs, probs))
+
+    monkeypatch.setattr(training.xgb, 'XGBClassifier', lambda **_kwargs: Recorder())
+    monkeypatch.setattr(training.xgb, 'XGBRegressor', lambda **_kwargs: Recorder())
+    full, fallback = training._train_precip_models(dataset, matrix)
+    assert (full[2], fallback[2]) == pytest.approx((0.26, 0.51))
+    expected_far = original.copy()
+    expected_far[
+        :, [WET_FEAT.index('era5_seasonal_log_ratio'), WET_FEAT.index('precip_wet_bias')]
+    ] = 0
+    assert len(fits) == 4
+    for i, expected in enumerate((original, expected_far)):
+        np.testing.assert_array_equal(fits[2 * i][0], expected, strict=True)
+        np.testing.assert_array_equal(fits[2 * i][1], [0, 1, 1, 0])
+        np.testing.assert_array_equal(fits[2 * i + 1][0], expected[[1, 2]], strict=True)
+        np.testing.assert_array_equal(fits[2 * i + 1][1], [1.5, 2.5])
+        np.testing.assert_array_equal(predictions[i], expected, strict=True)
+    np.testing.assert_array_equal(matrix, original, strict=True)
+
+
+def test_cv_uses_fold_seasonality_and_preserves_feature_matrices(monkeypatch: pytest.MonkeyPatch):
+    # Three stations per fold. Two are near the opposite fold, one is far away.
+    even, odd = np.arange(0, 6, 2), np.arange(1, 6, 2)
+    monkeypatch.setattr(training, '_cv_splits', lambda *_args: iter([(even, odd), (odd, even)]))
+    data = pd.DataFrame(0.0, index=range(6), columns=sorted(set(FEATURE_COLS + WET_FEAT))).assign(
+        station_id=range(6),
+        date=pd.Timestamp('2020-01-01'),
+        month=1,
+        lon=[0, 0, 1, 1, 90, -90],
+        era5_seasonal_bias=[0.1, 1.0] * 3,
+        era5_seasonal_log_ratio=[1.0, 2.0] * 3,
+        precip_wet_bias=[0.2, 0.3] * 3,
+        bias=1.0,
+        reanalysis=10.0,
+        temperature=9.0,
+        obs_precip=1.0,
+        era5_precip=12.0,
+    )
+
+    class SeasonalBias:
+        def predict(self, x: np.ndarray):
+            return x[:, FEATURE_COLS.index('era5_seasonal_bias')]
+
+    monkeypatch.setattr(training, '_train_bias_regressor', lambda *_args: SeasonalBias())
+    temp = data[FEATURE_COLS].to_numpy(dtype=np.float32, copy=True)
+    validated = training.cross_validate_temp(data, 2, matrix=temp)
+    assert validated is not None
+    np.testing.assert_array_equal(validated[0]['corrected'], [9, 10, 9, 10, 9, 10])
+    np.testing.assert_array_equal(temp, data[FEATURE_COLS].to_numpy(np.float32))
+
+    class SeasonalAmount:
+        def __init__(self, base: int) -> None:
+            self.base = base
+
+        def predict(self, x: np.ndarray):
+            ratio = x[:, WET_FEAT.index('era5_seasonal_log_ratio')]
+            wet_bias = x[:, WET_FEAT.index('precip_wet_bias')]
+            return np.log1p(self.base + ratio + 10 * wet_bias)
+
+    full = (AlwaysWet(), SeasonalAmount(1), 0.5)
+    fallback = (AlwaysWet(), SeasonalAmount(9), 0.5)
+    monkeypatch.setattr(training, '_train_precip_models', lambda *_args: (full, fallback))
+    precip = data[WET_FEAT].to_numpy(dtype=np.float32, copy=True)
+    validated = training.cross_validate_precip(data, 2, matrix=precip)
+    assert validated is not None
+    np.testing.assert_allclose(validated[0]['corrected'], [6, 4, 6, 4, 9, 9], rtol=1e-6)
+    np.testing.assert_array_equal(precip, data[WET_FEAT].to_numpy(np.float32))
+
+
 def test_training_writes_cross_validated_quality_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, coastline_path: Path
 ):

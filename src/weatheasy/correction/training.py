@@ -27,12 +27,12 @@ from .climatology import (
 )
 from .coastline import Coastline
 from .precip import (
-    _SEASONAL_FEAT,
+    _SEASONAL_FEAT as _PRECIP_SEASONAL,
     HYBRID_RADIUS_KM,
     WET_BIAS_THRESHOLD,
     WET_FEAT,
     WET_THRESHOLD,
-    _predict,
+    _predict_matrix,
 )
 from .sources import DailyGridReader
 from .temperature import CORRECTION_THRESHOLD, FEATURE_COLS
@@ -270,7 +270,9 @@ def build_temp_artifacts(
     stations = prepare_stations(observations, ['temperature'])
     sampled, climate = _training_inputs(source, root, stations, source.temp_var, 1.0)
     dataset = _temp_features(sampled, climate)
-    model = _train_bias_regressor(dataset)
+    del stations, sampled
+    matrix = dataset[FEATURE_COLS].to_numpy(dtype=np.float32)
+    model = _train_bias_regressor(matrix, dataset['bias'].to_numpy(np.float32))
     lats, lons = climate.lats, climate.lons
     seasonal = idw_seasonal(dataset, 'era5_seasonal_bias', lats, lons)
 
@@ -294,7 +296,7 @@ def build_temp_artifacts(
         source,
         artifacts,
         'temp',
-        cross_validate_temp(dataset, cv_folds),
+        cross_validate_temp(dataset, cv_folds, matrix=matrix),
         observed='temperature',
     )
 
@@ -318,12 +320,10 @@ def _temp_features(sampled: pd.DataFrame, climate: Climatology) -> pd.DataFrame:
     return dataset
 
 
-def _train_bias_regressor(dataset: pd.DataFrame) -> Any:
-    x = dataset[FEATURE_COLS].astype(np.float32).to_numpy()
-    y = dataset['bias'].astype(np.float32).to_numpy()
+def _train_bias_regressor(matrix: NDArray[np.float32], bias: NDArray[np.float32]) -> Any:
     model = xgb.XGBRegressor(**_XGB_PARAMS)
-    model.fit(x, y, verbose=False)
-    _LOG.info('Trained temperature regressor on %d rows', len(dataset))
+    model.fit(matrix, bias, verbose=False)
+    _LOG.info('Trained temperature regressor on %d rows', len(matrix))
     return model
 
 
@@ -425,7 +425,8 @@ def _idw(src: NDArray, monthly: _MonthlyValues, target: NDArray) -> _MonthlyValu
 
 # ── Precipitation training ──────────────────────────────────────────────────
 
-_PRECIP_SEASONAL = ['era5_seasonal_log_ratio', 'precip_wet_bias']
+_SEASONAL_INDICES = [WET_FEAT.index(column) for column in _PRECIP_SEASONAL]
+type _PrecipModel = tuple[Any, Any, float]
 
 
 def build_precip_artifacts(
@@ -444,12 +445,11 @@ def build_precip_artifacts(
     )
     dataset = _precip_features(sampled, climate, coastline)
 
-    clf, reg = _train_two_stage(dataset)
-    fallback = dataset.copy()
-    fallback[_PRECIP_SEASONAL] = np.float32(0.0)
-    fallback_clf, fallback_reg = _train_two_stage(fallback)
-    threshold = _tune_threshold(clf, dataset)
-    fallback_threshold = _tune_threshold(fallback_clf, fallback)
+    del stations, sampled
+    matrix = dataset[WET_FEAT].to_numpy(dtype=np.float32, copy=True)
+    (clf, reg, threshold), (fallback_clf, fallback_reg, fallback_threshold) = _train_precip_models(
+        dataset, matrix
+    )
 
     lats, lons = climate.lats, climate.lons
     fields = _idw_seasonal(dataset, _PRECIP_SEASONAL, lats, lons)
@@ -485,7 +485,7 @@ def build_precip_artifacts(
         source,
         artifacts,
         'precip',
-        cross_validate_precip(dataset, cv_folds),
+        cross_validate_precip(dataset, cv_folds, matrix=matrix),
         observed='obs_precip',
     )
 
@@ -528,26 +528,41 @@ def _precip_features(
     return dataset.drop(columns=['_log_ratio', '_wet_diff'])
 
 
-def _train_two_stage(dataset: pd.DataFrame) -> tuple[Any, Any]:
+def _train_precip_models(
+    dataset: pd.DataFrame, matrix: NDArray[np.float32], rows: NDArray | None = None
+) -> tuple[_PrecipModel, _PrecipModel]:
+    """Fit both variants using one writable matrix, restoring shared features for CV."""
+    wet = dataset['obs_wet'].to_numpy()
+    amount = dataset['obs_precip_log'].to_numpy()
+    if rows is not None:
+        matrix = matrix[rows]
+        wet = wet[rows]
+        amount = amount[rows]
+    wet_rows = np.flatnonzero(wet == 1)
+    wet_amount = amount[wet_rows]
+    full = _train_two_stage(matrix, wet, wet_rows, wet_amount)
+    matrix[:, _SEASONAL_INDICES] = 0
+    try:
+        fallback = _train_two_stage(matrix, wet, wet_rows, wet_amount)
+    finally:
+        if rows is None:
+            for column, index in zip(_PRECIP_SEASONAL, _SEASONAL_INDICES, strict=True):
+                matrix[:, index] = dataset[column].to_numpy()
+    return full, fallback
+
+
+def _train_two_stage(
+    matrix: NDArray[np.float32], wet: NDArray, wet_rows: NDArray, wet_amount: NDArray
+) -> _PrecipModel:
     clf = xgb.XGBClassifier(**_XGB_PARAMS, eval_metric='logloss')
-    clf.fit(
-        dataset[WET_FEAT].astype(np.float32).to_numpy(),
-        dataset['obs_wet'].to_numpy(),
-        verbose=False,
-    )
-    wet = dataset[dataset['obs_wet'] == 1]
+    clf.fit(matrix, wet, verbose=False)
     reg = xgb.XGBRegressor(**_XGB_PARAMS)
-    reg.fit(
-        wet[WET_FEAT].astype(np.float32).to_numpy(),
-        wet['obs_precip_log'].to_numpy(),
-        verbose=False,
-    )
-    return clf, reg
+    reg.fit(matrix[wet_rows], wet_amount, verbose=False)
+    threshold = _tune_threshold(clf.predict_proba(matrix)[:, 1], float(wet.mean()))
+    return clf, reg, threshold
 
 
-def _tune_threshold(clf: Any, dataset: pd.DataFrame) -> float:
-    probs = clf.predict_proba(dataset[WET_FEAT].astype(np.float32).to_numpy())[:, 1]
-    target = float(dataset['obs_wet'].mean())
+def _tune_threshold(probs: NDArray, target: float) -> float:
     best_t, best_score = 0.5, np.inf
     for t in np.linspace(0.1, 0.9, 81):
         score = abs(float((probs >= t).mean()) - target)
@@ -649,29 +664,41 @@ def _cv_splits(dataset: pd.DataFrame, folds: int) -> Iterator[tuple[NDArray, NDA
     return GroupKFold(n_splits=folds).split(dataset, groups=dataset['station_id'])
 
 
-def cross_validate_temp(dataset: pd.DataFrame, folds: int) -> tuple[pd.DataFrame, int] | None:
+def cross_validate_temp(
+    dataset: pd.DataFrame, folds: int, *, matrix: NDArray[np.float32] | None = None
+) -> tuple[pd.DataFrame, int] | None:
     """Corrected temperature of each held-out station, as inference would produce it."""
     splits = _cv_splits(dataset, folds)
     if splits is None:
         return None
+    if matrix is None:
+        matrix = dataset[FEATURE_COLS].to_numpy(dtype=np.float32)
+    target = dataset['bias'].to_numpy(np.float32)
+    raw = dataset['reanalysis'].to_numpy()
+    locations = dataset[['lat', 'lon', 'month', 'station_id', 'era5_seasonal_bias']]
     corrected = np.full(len(dataset), np.nan, np.float32)
     count = 0
     for train_idx, test_idx in splits:
         count += 1
-        train = dataset.iloc[train_idx]
-        test = dataset.iloc[test_idx].copy()
-        test['era5_seasonal_bias'] = idw_points(train, 'era5_seasonal_bias', test)
-        model = _train_bias_regressor(train)
-        bias = model.predict(test[FEATURE_COLS].astype(np.float32).to_numpy()).astype(np.float32)
-        bias[np.abs(test['era5_seasonal_bias'].to_numpy()) < CORRECTION_THRESHOLD] = 0.0
-        corrected[test_idx] = test['reanalysis'].to_numpy() - bias
+        seasonal = idw_points(
+            locations.iloc[train_idx], 'era5_seasonal_bias', locations.iloc[test_idx]
+        )
+        model = _train_bias_regressor(matrix[train_idx], target[train_idx])
+        test = matrix[test_idx]
+        test[:, FEATURE_COLS.index('era5_seasonal_bias')] = seasonal
+        bias = model.predict(test).astype(np.float32)
+        bias[np.abs(seasonal) < CORRECTION_THRESHOLD] = 0.0
+        corrected[test_idx] = raw[test_idx] - bias
+        del test
     frame = dataset[['station_id', 'date', 'temperature']].assign(
         raw=dataset['reanalysis'].to_numpy(), corrected=corrected
     )
     return frame, count
 
 
-def cross_validate_precip(dataset: pd.DataFrame, folds: int) -> tuple[pd.DataFrame, int] | None:
+def cross_validate_precip(
+    dataset: pd.DataFrame, folds: int, *, matrix: NDArray[np.float32] | None = None
+) -> tuple[pd.DataFrame, int] | None:
     """Corrected precipitation of each held-out station, as inference would produce it.
 
     Inference recalibrates the wet threshold per day from the whole grid; held-out
@@ -680,35 +707,39 @@ def cross_validate_precip(dataset: pd.DataFrame, folds: int) -> tuple[pd.DataFra
     splits = _cv_splits(dataset, folds)
     if splits is None:
         return None
+    if matrix is None:
+        matrix = dataset[WET_FEAT].to_numpy(dtype=np.float32)
+    locations = dataset[['station_id', 'lat', 'lon', 'month', *_PRECIP_SEASONAL]]
+    raw = dataset['era5_precip'].to_numpy()
     corrected = np.full(len(dataset), np.nan, np.float32)
     count = 0
     for train_idx, test_idx in splits:
         count += 1
-        train = dataset.iloc[train_idx]
-        test = dataset.iloc[test_idx].copy()
-        for column, values in _idw_points(train, _PRECIP_SEASONAL, test).items():
-            test[column] = values
-        clf, reg = _train_two_stage(train)
-        fallback = train.copy()
-        fallback[_PRECIP_SEASONAL] = np.float32(0.0)
-        fallback_clf, fallback_reg = _train_two_stage(fallback)
-        threshold = _tune_threshold(clf, train)
-        fallback_threshold = _tune_threshold(fallback_clf, fallback)
+        train = locations.iloc[train_idx]
+        test = locations.iloc[test_idx]
+        seasonal = _idw_points(train, _PRECIP_SEASONAL, test)
         train_coords = train[['lat', 'lon']].drop_duplicates().to_numpy(np.float64)
         stations, inverse = np.unique(
             test[['lat', 'lon']].to_numpy(np.float64), axis=0, return_inverse=True
         )
+        del train, test
         near_station = features.point_distances_km(stations, train_coords).min(axis=1)
         near = (near_station < HYBRID_RADIUS_KM)[inverse.ravel()]
-        result = np.zeros(len(test), np.float32)
+        full, fallback = _train_precip_models(dataset, matrix, train_idx)
+        result = np.zeros(len(test_idx), np.float32)
         if near.any():
-            result[near] = _predict(test[near], clf, reg, threshold)
+            local = matrix[test_idx[near]]
+            for column, index in zip(_PRECIP_SEASONAL, _SEASONAL_INDICES, strict=True):
+                local[:, index] = seasonal[column][near]
+            result[near] = _predict_matrix(local, *full)
+            del local
         if (~near).any():
-            far = test[~near].copy()
-            far[_SEASONAL_FEAT] = np.float32(0.0)
-            result[~near] = _predict(far, fallback_clf, fallback_reg, fallback_threshold)
-        suppress = np.abs(test['precip_wet_bias'].to_numpy()) < WET_BIAS_THRESHOLD
-        result[suppress] = test['era5_precip'].to_numpy()[suppress]
+            far = matrix[test_idx[~near]]
+            far[:, _SEASONAL_INDICES] = 0
+            result[~near] = _predict_matrix(far, *fallback)
+            del far
+        suppress = np.abs(seasonal['precip_wet_bias']) < WET_BIAS_THRESHOLD
+        result[suppress] = raw[test_idx[suppress]]
         corrected[test_idx] = np.maximum(result, 0.0)
     frame = dataset[['station_id', 'date', 'obs_precip']].assign(
         raw=dataset['era5_precip'].to_numpy(), corrected=corrected
