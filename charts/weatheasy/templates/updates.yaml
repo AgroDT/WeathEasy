@@ -16,8 +16,14 @@
     - --store
     - {{ required (printf "sources.%s.store is required" .source) (index $root.Values.sources .source).store | quote }}
     {{- if .correction }}
+    {{- with $job.correction.only }}
+    - --only
+    - {{ . | quote }}
+    {{- end }}
+    {{- with $job.correction.dem }}
     - --dem
-    - {{ required (printf "sources.%s.update.correction.dem is required" .source) $job.correction.dem | quote }}
+    - {{ . | quote }}
+    {{- end }}
     - --artifacts
     - {{ required (printf "sources.%s.update.correction.artifacts is required" .source) $job.correction.artifacts | quote }}
     {{- else }}

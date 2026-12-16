@@ -458,6 +458,11 @@ def test_correction_cli_preserves_s3_uri_and_reuses_filesystem(  # noqa: PLR0915
                     'date': '2026-01-01',
                     'temperature': 8,
                     'precipitation': 3,
+                    'Tmin_C': 4,
+                    'Tmax_C': 12,
+                    'wind_spd_ms': 2,
+                    'rh_pct': 60,
+                    'dewpoint_C': 1,
                     'elevation': 123.0,
                     'slope_we': 0.1,
                     'slope_sn': 0.2,
@@ -479,6 +484,7 @@ def test_correction_cli_preserves_s3_uri_and_reuses_filesystem(  # noqa: PLR0915
         coastline: Path | None,
         cv_folds: int,
         dem_store: object,
+        **_periods,
     ):
         assert only is None
         assert cv_folds == 5
@@ -492,6 +498,11 @@ def test_correction_cli_preserves_s3_uri_and_reuses_filesystem(  # noqa: PLR0915
                 'date': '2026-01-01',
                 'temperature': 8,
                 'precipitation': 3,
+                'Tmin_C': 4,
+                'Tmax_C': 12,
+                'wind_spd_ms': 2,
+                'rh_pct': 60,
+                'dewpoint_C': 1,
                 'elevation': 123.0,
                 'slope_we': 0.1,
                 'slope_sn': 0.2,
@@ -499,9 +510,9 @@ def test_correction_cli_preserves_s3_uri_and_reuses_filesystem(  # noqa: PLR0915
         ]
         received.append((root, None, artifacts))
 
-    def correct_store(source, root, artifacts, terrain, *, begin, end):  # noqa: ANN001, ARG001
+    def correct_store(source, root, artifacts, terrain, *, begin, end, only):  # noqa: ANN001, ARG001
         received.append((root, terrain, artifacts))
-        return 0
+        return {}
 
     monkeypatch.setattr(training, 'build_artifacts', build_artifacts)
     monkeypatch.setattr(apply, 'correct_store', correct_store)

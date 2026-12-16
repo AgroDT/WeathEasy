@@ -379,7 +379,7 @@
                     },
                     "dem": {
                       "type": "string",
-                      "description": "Published DEM Zarr URI; required when this update and correction are enabled.",
+                      "description": "Prepared terrain Zarr URI for temp and precip.",
                       "default": ""
                     },
                     "artifacts": {
@@ -391,6 +391,21 @@
                       "type": "object",
                       "description": "Correction container resource requests and limits.",
                       "default": {}
+                    },
+                    "only": {
+                      "type": "string",
+                      "enum": [
+                        "",
+                        "temp",
+                        "precip",
+                        "tmin",
+                        "tmax",
+                        "wind",
+                        "rh",
+                        "dpt"
+                      ],
+                      "default": "",
+                      "description": "Apply one model or leave empty for all published models."
                     }
                   },
                   "additionalProperties": false
@@ -435,14 +450,29 @@
                       "correction": {
                         "allOf": [
                           {
-                            "properties": {
-                              "dem": {
-                                "minLength": 1
-                              }
+                            "if": {
+                              "properties": {
+                                "only": {
+                                  "enum": [
+                                    "temp",
+                                    "precip"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "only"
+                              ]
                             },
-                            "required": [
-                              "dem"
-                            ]
+                            "then": {
+                              "properties": {
+                                "dem": {
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "dem"
+                              ]
+                            }
                           },
                           {
                             "properties": {
@@ -618,7 +648,7 @@
                     },
                     "dem": {
                       "type": "string",
-                      "description": "Published DEM Zarr URI; required when this update and correction are enabled.",
+                      "description": "Prepared terrain Zarr URI for temp and precip.",
                       "default": ""
                     },
                     "artifacts": {
@@ -630,6 +660,21 @@
                       "type": "object",
                       "description": "Correction container resource requests and limits.",
                       "default": {}
+                    },
+                    "only": {
+                      "type": "string",
+                      "enum": [
+                        "",
+                        "temp",
+                        "precip",
+                        "tmin",
+                        "tmax",
+                        "wind",
+                        "rh",
+                        "dpt"
+                      ],
+                      "default": "",
+                      "description": "Apply one model or leave empty for all published models."
                     }
                   },
                   "additionalProperties": false
@@ -674,14 +719,29 @@
                       "correction": {
                         "allOf": [
                           {
-                            "properties": {
-                              "dem": {
-                                "minLength": 1
-                              }
+                            "if": {
+                              "properties": {
+                                "only": {
+                                  "enum": [
+                                    "temp",
+                                    "precip"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "only"
+                              ]
                             },
-                            "required": [
-                              "dem"
-                            ]
+                            "then": {
+                              "properties": {
+                                "dem": {
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "dem"
+                              ]
+                            }
                           },
                           {
                             "properties": {

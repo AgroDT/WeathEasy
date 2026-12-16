@@ -21,6 +21,7 @@ from weatheasy.storage import (
     delete_group,
     group_attrs,
     group_exists,
+    invalidate_corrections,
     last_date,
     open_dataset,
     prepare_dataset,
@@ -325,23 +326,15 @@ def _repair_cfs2_reanalysis(
         ready = [day for day in days if day in available]
         if not ready:
             continue
-        # Raw changes invalidate an already published correction before mutation.
-        if kind == 'flx' and group_exists(store, 'reanalysis/correction'):
-            attrs = group_attrs(store, 'reanalysis/correction')
-            if attrs.get('committed_length'):
-                earliest = min(str(ready[0]), str(attrs.get('source_changed_from', ready[0])))
-                set_group_attrs(
-                    store,
-                    'reanalysis/correction',
-                    source_changed_from=earliest,
-                    write_state='writing',
-                )
-        for field in ('TMIN', 'TMAX', 'WIND', 'DPT') if kind == 'flx' else ('RH',):
-            corrected_path = f'reanalysis/agro_correction/{field}'
-            if group_exists(store, corrected_path):
-                attrs = group_attrs(store, corrected_path)
-                earliest = min(str(ready[0]), str(attrs.get('source_changed_from') or ready[0]))
-                set_group_attrs(store, corrected_path, source_changed_from=earliest)
+        invalidate_corrections(
+            store,
+            (
+                const.correction_group('cfs2', field)
+                for field in const.CORRECTION_FIELDS.values()
+                if (field == 'RH') == (kind == 'pgb')
+            ),
+            ready[0],
+        )
         with open_dataset(store, f'reanalysis/{kind}') as existing:
             template = existing.isel(time=slice(0, 1))
             replace_blocks(
@@ -450,9 +443,8 @@ def _daily_cfs2(
         daily = xr.Dataset(data, coords={axis: sample[axis] for axis in ('latitude', 'longitude')})
         if kind == 'flx' and product == 'reanalysis':
             derived = _cfs_agro_samples(combined)
-            names = [name for name in derived if template is None or name in template]
-            if names:
-                daily = daily.merge(derived[names].mean('time', skipna=False, keep_attrs=True))
+            if derived:
+                daily = daily.merge(derived.mean('time', skipna=False, keep_attrs=True))
     daily = daily.drop_vars('spatial_ref', errors='ignore')
     if 'time' in daily.dims:
         daily = daily.isel(time=0, drop=True)

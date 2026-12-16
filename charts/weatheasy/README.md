@@ -44,9 +44,9 @@ helm template weatheasy charts/weatheasy -f charts/weatheasy/examples/era5-only.
 Enable `sources.era5.update.enabled` only if this deployment should download data.
 An existing prepared store needs S3 read access; CDS credentials are needed only
 for ERA5 downloads.
-Local paths belong to local CLI usage. Models and DEM must already be
-published before enabling correction; this chart does not train models or prepare
-DEM. CMIP6 preparation and EMDNA remain separate, explicitly invoked workflows.
+Publish model artifacts before enabling correction. Set `update.correction.only`
+to one model or leave it empty to apply every published model. Set
+`update.correction.dem` when applying `temp` or `precip`. CMIP6 preparation and EMDNA remain separate, explicitly invoked workflows.
 
 The API is exposed through a ClusterIP Service by default. External publication
 is optional (see below). You can access the Service locally with:
@@ -256,9 +256,10 @@ remain extensible and are validated by Kubernetes.
 | `sources.cfs2.update.envFrom` | array | `[]` | Source-specific Secret/ConfigMap references, appended to global entries. |
 | `sources.cfs2.update.extraEnv` | array | `[]` | Source-specific EnvVar entries, appended to global entries. |
 | `sources.cfs2.update.correction.enabled` | boolean | `false` | Apply correction after successful download. |
-| `sources.cfs2.update.correction.dem` | string | `""` | Published DEM Zarr URI; required when this update and correction are enabled. |
+| `sources.cfs2.update.correction.dem` | string | `""` | Prepared terrain Zarr URI for temp and precip. |
 | `sources.cfs2.update.correction.artifacts` | string | `""` | Published model artifact directory URI; required when this update and correction are enabled. |
 | `sources.cfs2.update.correction.resources` | object | `{}` | Correction container resource requests and limits. |
+| `sources.cfs2.update.correction.only` | string | `""` | Apply one model or leave empty for all published models. |
 | `sources.era5.store` | string | `""` | Independent ERA5 Zarr store URI; empty disables this source. |
 | `sources.era5.update.enabled` | boolean | `false` | Create the source CronJob. |
 | `sources.era5.update.schedule` | string | `"0 6 * * *"` | Cron schedule. |
@@ -274,9 +275,10 @@ remain extensible and are validated by Kubernetes.
 | `sources.era5.update.extraEnv` | array | `[{"name":"CDSAPI_URL","value":"https://cds.climate.copernicus.eu/api"}]` | Source-specific EnvVar entries, appended to global entries. |
 | `sources.era5.update.bbox` | array | `[]` | Optional ERA5 bounding box [north, west, south, east]. |
 | `sources.era5.update.correction.enabled` | boolean | `false` | Apply correction after successful download. |
-| `sources.era5.update.correction.dem` | string | `""` | Published DEM Zarr URI; required when this update and correction are enabled. |
+| `sources.era5.update.correction.dem` | string | `""` | Prepared terrain Zarr URI for temp and precip. |
 | `sources.era5.update.correction.artifacts` | string | `""` | Published model artifact directory URI; required when this update and correction are enabled. |
 | `sources.era5.update.correction.resources` | object | `{}` | Correction container resource requests and limits. |
+| `sources.era5.update.correction.only` | string | `""` | Apply one model or leave empty for all published models. |
 | `sources.cmip6.store` | string | `""` | Independent CMIP6 Zarr store URI; empty disables this source. |
 | `ingress.enabled` | boolean | `false` | Create an Ingress; requires API. |
 | `ingress.className` | string | `""` | Ingress controller class. |

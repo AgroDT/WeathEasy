@@ -16,7 +16,7 @@ def _print_vars(header: str, variables: Iterable[tuple[str, const.VarInfo]]) -> 
 
 def run(_args: Namespace) -> None:
     _print_vars('ERA5-Land variables:', const.ERA5_ALL_VARS.items())
-    _print_vars('Corrected ERA5 variables:', const.CORRECTION_INFO.items())
+    _print_vars('Corrected ERA5 and CFS2 reanalysis variables:', const.CORRECTION_INFO.items())
     _print_vars('CMIP6 variables:', const.CMIP6_VARS.items())
     _print_vars('CFS2 variables:', ((k, v.info) for k, v in const.CFS2_BANDS.items()))
 

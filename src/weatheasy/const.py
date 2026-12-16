@@ -10,7 +10,34 @@ class VarInfo(NamedTuple):
     ru: str
 
 
+CORRECTION_FIELDS = {
+    'temp': 'TMP',
+    'precip': 'PRATE',
+    'tmin': 'TMIN',
+    'tmax': 'TMAX',
+    'wind': 'WIND',
+    'rh': 'RH',
+    'dpt': 'DPT',
+}
+
+
+def correction_group(source: str, field: str, *, forecast: bool = False) -> str:
+    prefix = '' if source == 'era5' else ('forecast/' if forecast else 'reanalysis/')
+    return f'{prefix}correction/{field}'
+
+
 CORRECTION_INFO = {
+    'TMIN_corr': VarInfo(
+        'Corrected minimum temperature, °C', 'Скорректированная минимальная температура, °C'
+    ),
+    'TMAX_corr': VarInfo(
+        'Corrected maximum temperature, °C', 'Скорректированная максимальная температура, °C'
+    ),
+    'WIND_corr': VarInfo('Corrected wind speed, m/s', 'Скорректированная скорость ветра, м/с'),
+    'RH_corr': VarInfo(
+        'Corrected relative humidity, %', 'Скорректированная относительная влажность, %'
+    ),
+    'DPT_corr': VarInfo('Corrected dew point, °C', 'Скорректированная точка росы, °C'),
     'TMP_corr': VarInfo(
         en='Bias-corrected daily temperature, °C',
         ru='Скорректированная температура, °C',

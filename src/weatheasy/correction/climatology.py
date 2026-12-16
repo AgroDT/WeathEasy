@@ -24,10 +24,7 @@ SCHEMA = 'cell_month_v1'
 TEMP_FILES = ('climatology.npz', 'model.joblib', 'seasonal_bias_grid.npz', 'lats.npy', 'lons.npy')
 PRECIP_FILES = (
     'climatology.npz',
-    'clf.joblib',
-    'reg.joblib',
-    'fallback_clf.joblib',
-    'fallback_reg.joblib',
+    'model.joblib',
     'train_coords.npy',
     'log_dist_coast.npy',
     'lats.npy',
@@ -54,18 +51,22 @@ def write_manifest(directory: FileStore, files: tuple[str, ...]) -> None:
         stream.write(json.dumps(manifest, sort_keys=True).encode('utf-8'))
 
 
-def verify_manifest(directory: FileStore, files: tuple[str, ...]) -> None:
+def read_manifest(directory: FileStore, files: tuple[str, ...]) -> dict[str, str]:
     if not directory.exists('manifest.json'):
-        msg = f'{directory.root}: old or incomplete correction artifacts; retrain'
+        msg = f'{directory.root}: missing correction manifest; retrain'
         raise ValueError(msg)
     with directory.open('manifest.json') as stream:
         manifest = json.load(stream)
     if manifest.get('schema') != SCHEMA or set(manifest.get('files', {})) != set(files):
         msg = f'{directory.root}: incompatible correction artifacts; retrain'
         raise ValueError(msg)
+    return manifest['files']
+
+
+def verify_manifest(directory: FileStore, files: tuple[str, ...]) -> None:
+    hashes = read_manifest(directory, files)
     if any(
-        not directory.exists(name) or _digest(directory, name) != manifest['files'][name]
-        for name in files
+        not directory.exists(name) or _digest(directory, name) != hashes[name] for name in files
     ):
         msg = f'{directory.root}: incomplete or modified correction artifacts; retrain'
         raise ValueError(msg)
@@ -95,10 +96,6 @@ class Climatology:
 
     @classmethod
     def load(cls, directory: FileStore, source: Source, variable: str) -> Climatology:
-        if not directory.exists('climatology.npz'):
-            msg = f'{directory.root}: old correction artifacts have no cell/month climatology; '
-            msg += 'retrain'
-            raise ValueError(msg)
         with (
             directory.open('climatology.npz') as stream,
             np.load(stream, allow_pickle=False) as data,

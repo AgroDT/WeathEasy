@@ -396,6 +396,15 @@ def truncate_group(store: Store, group: str, count: int) -> None:
     zarr.consolidate_metadata(store)
 
 
+def invalidate_corrections(store: Store, paths: Iterable[str], first: date) -> None:
+    """Hide affected fields before replacing raw days and retain the earliest repair."""
+    for path in paths:
+        if group_exists(store, path):
+            changed = group_attrs(store, path).get('source_changed_from')
+            earliest = min(str(first), str(changed or first))
+            set_group_attrs(store, path, source_changed_from=earliest, write_state='writing')
+
+
 def replace_blocks(
     store: Store, group: str, datasets: Iterable[xr.Dataset], *, work_dir: Path
 ) -> None:

@@ -139,7 +139,7 @@ servers, and (possibly) star positions.
 | `query`, `list-vars`, `download cmip6` | Base package |
 | `download cfs2`, `download era5` | `prepare` |
 | `correction train`, `correction apply`, `correction prepare-dem`, `correction prepare-stations` | `correction` |
-| `download cfs2 --artifacts ... --dem ...` | `prepare` and `correction` |
+| `download cfs2 --artifacts ...`, `download era5 --artifacts ...` | `prepare` and `correction` |
 | `emdna temperature`, `emdna precipitation` | `emdna` |
 
 All CLI commands can be invoked as `weatheasy ...` or `python -m weatheasy ...`.
@@ -271,10 +271,8 @@ Set `--reanalysis-recheck-days N` to change the window, or `0` to disable it.
 The loader records newly incomplete dates per grid in the root
 `cfs2_incomplete_days` attribute before writing their NaN rows. Only marked dates are
 eligible for recheck, and the marker is removed after successful publication.
-There is no scan or automatic repair of unmarked gaps written by older versions.
-Those require a separate, explicitly run one-off repair. Dates absent from the
-time coordinate also require a separate repair; the loader replaces existing
-days rather than inserting new timestamps.
+Unmarked gaps and dates missing from the time coordinate require separate repair.
+The loader only replaces rows for existing timestamps.
 Only a complete set of four valid six-hourly source files is used for repair.
 Older gaps remain unchanged. Reanalysis and forecast stores and API selection
 rules remain separate and unchanged.
@@ -381,12 +379,11 @@ and scheduled updates with durable data in S3.
 ## Forecast storage and updates
 
 Each source uses its own Zarr v3 store. Within it, CFS2 has
-`reanalysis/{flx,pgb}`, `forecast/{flx,pgb}`, `reanalysis/correction` and
-`forecast/correction`;
-ERA5 has `daily` and `correction`; CMIP6 has one group per variable.
+`reanalysis/{flx,pgb}`, `forecast/{flx,pgb}`, `reanalysis/correction/<FIELD>` and
+`forecast/correction/<FIELD>`;
+ERA5 has `daily` and `correction/<FIELD>`; CMIP6 has one group per variable.
 Source metadata such as CFS2’s `updated` and ERA5’s `request_bbox` live at the
-store root. Existing combined stores need their source groups moved into
-separate store roots; there is no automatic migration or legacy-layout fallback.
+store root.
 
 Prepared data uses Zarr v3. Before writing, rioxarray adds CF CRS and coordinate
 metadata, including the product's sphere/ellipsoid parameters and WKT in
@@ -437,8 +434,8 @@ Repaired reanalysis days are staged in `--work-dir` and applied together to each
 affected destination chunk, preserving neighboring days. Original chunk objects
 are backed up under `<group>/.replace-backup/` before the group is marked as
 writing. A failed replacement is restored before retrying or appending; successful
-publication removes the backup. Repaired temperature/flux data mark any existing
-reanalysis correction as stale; the next `correction apply cfs2` recomputes its
+publication removes the backup. Repaired data mark each affected reanalysis
+correction as stale; the next `correction apply cfs2` recomputes its
 tail from the earliest repaired date, preserving the preceding history.
 Correction reads source time chunks in spatial tiles into temporary memory-mapped
 files, runs the existing daily models, and writes the resulting time block.
@@ -473,6 +470,42 @@ There are no forecast generations or reader snapshots: requests and already-open
 xarray datasets are not protected against concurrent replacement. Coordinate
 external jobs and direct readers to avoid this window; publication is not an
 atomic multi-object transaction on S3.
+
+## Daily bias correction
+
+`correction train SOURCE` trains all seven models by default. Use `--only` to
+select one model for training, application or automatic correction after download.
+
+| Model | Station column | Output | Unit |
+|---|---|---|---|
+| temp | temperature | TMP_corr | °C |
+| precip | precipitation | PRATE_corr | mm/day |
+| tmin | Tmin_C | TMIN_corr | °C |
+| tmax | Tmax_C | TMAX_corr | °C |
+| wind | wind_spd_ms | WIND_corr | m/s |
+| rh | rh_pct | RH_corr | % |
+| dpt | dewpoint_C | DPT_corr | °C |
+
+Each model needs its source field in the prepared archive. CFSv2 RH uses
+the PGB grid. Other CFSv2 models use FLX. ERA5 uses the daily grid.
+The five seasonal models use the raw daily value and day of year. Set
+`--train-begin`, `--train-end`, `--test-begin`, `--test-end` to override their
+inclusive training (2000–2019) and validation (2020–2025) periods. Choose
+periods covered by the archive and observations. A candidate needs paired data
+in every year, lower absolute bias and no increase in MAE to be published.
+
+```sh
+weatheasy correction train era5 --only wind --store ./era5.zarr \
+    --stations ./stations.parquet --artifacts ./models
+weatheasy correction apply era5 --only wind --store ./era5.zarr --artifacts ./models
+```
+
+`correction apply` processes all published models by default. Each field has
+its own commit marker and model ID. A changed model rebuilds its field, and
+repaired source dates invalidate the corresponding correction tail.
+Passing `--artifacts` to `download era5` or `download cfs2` runs the same
+application step after ingest. Supply `--dem` whenever temp or precip is selected.
+Use `agro point` and `agro compare` for [agroclimate summaries](docs/agro-weather-ml-training.md).
 
 ## Terrain for bias correction
 
@@ -571,13 +604,14 @@ in WGS84 degrees. A west bound greater than the east bound selects an interval
 across the antimeridian. When omitted, the region covers the full prepared
 reanalysis grid. Reanalysis and forecast correction use the grid saved in
 the models, which must match the prepared terrain. Changing the region requires
-preparing new terrain and retraining both models on the new grid.
+retraining affected models and preparing matching terrain for temp and precip.
 
 ```sh
 weatheasy correction prepare-dem cfs2 --store ./cfs2.zarr --bbox 82 19 41 -160 \
     --dem-source https://s3.esoil.ru/datasets/copernicus-dem-90m.zarr \
     --output ./cfs2-terrain.zarr
 weatheasy correction train cfs2 --store ./cfs2.zarr --bbox 82 19 41 -160 \
+    --train-begin 2012-01-01 \
     --stations ./stations-terrain.parquet --coastline ./coastline.geojson \
     --artifacts ./models
 weatheasy correction apply cfs2 --store ./cfs2.zarr \
@@ -589,15 +623,12 @@ example spans approximately 85°S to 84°N, so a global CFSv2 grid needs a DEM
 that also covers the poles.
 
 Precipitation training requires a local `--coastline` file, including when
-`correction train` trains both models. Supply an RFC 7946 GeoJSON FeatureCollection
+training all models. Supply an RFC 7946 GeoJSON FeatureCollection
 with `LineString` or `MultiLineString` features in WGS 84 longitude and latitude.
 Include only the shorelines you want to use, including any selected inland
 seas. Training calculates distance at the station locations and saves the
 distance feature on the model grid with the coastline file's SHA-256 digest.
-Application uses the saved feature. Retrain existing precipitation models with
-`--only precip --coastline ./coastline.geojson` if the grid and reanalysis snapshot
-still match the temperature model. If the archive has grown, train both models
-on the current snapshot. Temperature-only training works without a coastline file.
+Application uses the saved feature. Temperature-only training works without a coastline file.
 
 Weather preparation averages elevation over each correction cell using spherical
 area weights and computes slopes on that surface. Global longitude sources wrap
@@ -610,13 +641,10 @@ columns and attaches elevation and local slopes from native-resolution terrain.
 Both commands read source terrain in spatial windows instead of loading the
 entire source dataset. Existing outputs require explicit `--overwrite`.
 
-`correction apply --dem` now means prepared source-grid terrain. Application
-loads it once and shares the arrays between temperature and precipitation;
-it performs no interpolation or checks against the weather grid. Prepare and
-supply the correct dataset yourself. Training has no `--dem` argument: its
-station Parquet must already contain `elevation`, `slope_we` and `slope_sn`.
-Existing users must prepare source-specific terrain, enrich their stations and
-retrain models because the terrain features have changed.
+Temperature and precipitation share the prepared terrain from `correction apply --dem`.
+Its grid must match the models. For these two models the station Parquet must
+contain `elevation`, `slope_we` and `slope_sn`. The optional training argument
+`--dem` enables a CFSv2 forecast consistency report.
 
 Use `weatheasy correction --help` to list preparation, training, and application
 commands. Use `weatheasy correction train --help` to list sources and
@@ -625,8 +653,10 @@ pattern applies to `prepare-dem` and `apply`. Argument defaults are included in
 command help automatically. Application date bounds (`--begin` and `--end`)
 are inclusive; omitting them processes all pending committed weather days.
 
-The model directory accepts a local path or S3 URI. It contains separate joblib,
-NumPy and manifest files under `<source>/temp` and `<source>/precip`. Application
+The model directory accepts a local path or S3 URI. Each
+`<source>/<model>/` contains `model.joblib` and `manifest.json`. Terrain models
+also store NumPy grids. Rejected seasonal models go into `candidate/` with
+a separate report section, preserving the active model. Application
 reads these files directly through a filesystem; a downloaded local model bundle
 is unnecessary. Manifests are published after all files and validate their hashes
 before correction starts. Coordinate retraining and application to avoid reading
@@ -639,8 +669,9 @@ The CFS2 forecast has no station-matched history, so it is corrected with the
 CFS2 reanalysis models, which remove the systematic reanalysis-versus-station
 error. Forecast fields use the T126 Gaussian grid, while the reanalysis models use
 the regular 0.5° grid. The forecast is therefore linearly interpolated onto the
-reanalysis grid, and `forecast/correction` has the same grid as
-`reanalysis/correction`. Forecast-specific drift with lead time is not modelled.
+reanalysis grid. Forecast correction covers only `TMP` and `PRATE`. Each
+`forecast/correction/<FIELD>` uses the grid of the corresponding
+`reanalysis/correction/<FIELD>`. Forecast-specific drift with lead time is not modelled.
 
 The forecast is replaced on every download, so its correction is rebuilt as a
 whole. Pass the model directory and DEM to the download to correct each new
@@ -665,13 +696,14 @@ source and one readable `quality_report.md` at the model directory root, which
 combines every trained source. Retraining one corrector with `--only` replaces only
 its section.
 
-- **Reanalysis (ERA5-Land and CFSv2):** station-grouped cross-validation
+- **Temperature and precipitation (ERA5-Land and CFSv2):** station-grouped cross-validation
   (`--cv-folds`, default 5). Each station is scored by models trained without it.
   Its seasonal features are interpolated from the other stations, as at inference.
   The report shows raw and corrected bias, MAE, RMSE and correlation, overall and
   by month. For precipitation it adds wet-day fraction, POD, FAR, CSI, HSS (1 mm
   threshold) and the ratio of totals. Cross-validation retrains the models once
   per fold; `--cv-folds 0` skips it.
+- **Seasonal models:** validation by year range, with separate candidate sections.
 - **CFSv2 forecast:** pass `--dem` with the CFS2 terrain from `correction prepare-dem`
   to training to include this section. Forecast errors are not evaluated, because past forecasts are
   not kept. For each forecast month, the report compares the mean change the
@@ -680,8 +712,7 @@ its section.
 
 Library training receives enriched station observations as a `pandas.DataFrame`;
 reading the Parquet file belongs to the CLI. Training CLI inputs require
-`station_id`, `lat`, `lon`, `date`, `elevation`, `slope_we`, `slope_sn`, and
-`temperature` (°C) / `precipitation` (mm/day), according to `--only`.
+`station_id`, `lat`, `lon`, `date` and the selected station columns listed above.
 Calendar columns `year`/`month`/`day` are supported by the library API, but the
 training CLI requires `date`. Create a prepared `FileStore` with
 `weatheasy.file_storage.get_file_store` for model artifacts and pass it to training
@@ -722,7 +753,7 @@ independently when their arrays exist; otherwise the raw variable is used.
 Missing values within an existing corrected array remain missing. Set
 `use_corrected=False` to select both raw variables.
 
-Bias-correction models include a frozen monthly climatology. They remain valid
+Temperature and precipitation models include a frozen monthly climatology. They remain valid
 through ordinary daily appends to the raw Zarr store. If the raw store is deleted
 and recreated, retrain both temperature and precipitation models before applying
 correction, even when the dates and coordinates are unchanged.

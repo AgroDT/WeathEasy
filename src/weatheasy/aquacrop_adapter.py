@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from weatheasy import const
 from weatheasy.query import Coords, get_era5_data
 from weatheasy.storage import group_exists, open_dataset, pristine_group
 
@@ -136,13 +137,12 @@ def get_weather_data(
     precipitation threshold and nonpositive ET0 -> NaN policy are preserved.
     """
     available: set[str] = set()
-    if (
-        use_corrected
-        and group_exists(store, 'correction')
-        and not pristine_group(store, 'correction')
-    ):
-        with open_dataset(store, 'correction') as correction:
-            available = {str(name) for name in correction.data_vars}
+    if use_corrected:
+        for field in ('TMP', 'PRATE'):
+            path = const.correction_group('era5', field)
+            if group_exists(store, path) and not pristine_group(store, path):
+                with open_dataset(store, path) as correction:
+                    available.update(str(name) for name in correction.data_vars)
     tmp_var = 'TMP_corr' if 'TMP_corr' in available else 'TMP'
     prate_var = 'PRATE_corr' if 'PRATE_corr' in available else 'PRATE'
     raw = get_era5_data(

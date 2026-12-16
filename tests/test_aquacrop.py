@@ -170,8 +170,9 @@ def weather_store(tmp_path: Path, correction: tuple[str, ...] = ()):
 
     write_batch(root.store, 'daily', dataset(values))
     corrected = {'TMP_corr': [23, np.nan, 23, 23], 'PRATE_corr': [12, np.nan, 0.25, 1]}
-    if correction:
-        write_batch(root.store, 'correction', dataset({key: corrected[key] for key in correction}))
+    for key in correction:
+        path = 'correction/' + key.removesuffix('_corr')
+        write_batch(root.store, path, dataset({key: corrected[key]}))
     return root
 
 
@@ -222,7 +223,7 @@ def test_adapter_units_independent_fallback_and_readonly(
 
 
 def test_corrected_precipitation_nan_does_not_fall_back(corrected_weather: zarr.Group):
-    corrected_weather.get_array('correction/PRATE_corr')[3] = np.nan
+    corrected_weather.get_array('correction/PRATE/PRATE_corr')[3] = np.nan
     actual = read_weather(corrected_weather)
     assert np.isnan(actual.pr[3])
     assert read_weather(corrected_weather, use_corrected=False).pr[3] == pytest.approx(2)
@@ -254,7 +255,7 @@ def test_adapter_reads_corrected_fields_from_store_path(tmp_path: Path):
 
 def test_adapter_ignores_only_pristine_empty_correction_group(tmp_path: Path):
     root = weather_store(tmp_path)
-    correction = root.require_group('correction')
+    correction = root.require_group('correction/TMP')
     actual = get_weather_data(
         store=get_store(tmp_path / 'weather'),
         latitude=50.8,
@@ -278,6 +279,6 @@ def test_adapter_ignores_only_pristine_empty_correction_group(tmp_path: Path):
 
 def test_adapter_rejects_array_in_place_of_correction_group(tmp_path: Path):
     root = weather_store(tmp_path)
-    root.create_array('correction', shape=(1,), dtype='i4')
+    root.create_array('correction/TMP', shape=(1,), dtype='i4')
     with pytest.raises(TypeError, match='must be a Zarr group'):
         read_weather(root)

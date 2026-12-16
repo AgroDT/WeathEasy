@@ -3,6 +3,7 @@
 import hashlib
 import json
 from collections import Counter
+from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -55,7 +56,8 @@ def coastline_path(tmp_path: Path) -> Path:
 def init_stubbed_models(monkeypatch: pytest.MonkeyPatch):
     class FakeTemperature:
         artifact_id = 'test-artifact'
-        climatology = None
+        terrain = None
+        climatology: Climatology
 
         def __init__(self, source: Source, _artifacts_dir, _dem_store) -> None:  # noqa: ANN001
             self.source = source
@@ -70,9 +72,21 @@ def init_stubbed_models(monkeypatch: pytest.MonkeyPatch):
         def correct_grid(self, _day, values, _lats, _lons):  # noqa: ANN001
             return {'corrected': values * self.source.precip_to_mm / 2}
 
+    def set_grid(source: Source, root: zarr.Group) -> None:
+        lats, lons = source.grid(root)
+        FakeTemperature.climatology = Climatology(
+            np.empty(0, dtype=np.float32),
+            None,
+            lats,
+            lons,
+            {'first_day': '', 'last_day': '', 'day_count': 0, 'days_sha256': ''},
+        )
+
+    monkeypatch.setattr(apply, 'selected_models', lambda *_args, **_kwargs: ['temp', 'precip'])
     monkeypatch.setattr(apply.features, 'load_dem', lambda _store, **_kwargs: {})
     monkeypatch.setattr(apply, 'TemperatureCorrector', FakeTemperature)
     monkeypatch.setattr(apply, 'PrecipCorrector', FakePrecipitation)
+    return set_grid
 
 
 @pytest.fixture(name='temperature_correction')
@@ -343,16 +357,17 @@ def heterogeneous_store(tmp_path: Path, source: Source):
     return root, station, (li, lo)
 
 
-@pytest.mark.usefixtures('stubbed_models')
 def test_correction_append_and_rebuild_resets_progress(
+    stubbed_models: Callable,
     tmp_path: Path,
 ):
     root, first = raw_store(tmp_path)
+    stubbed_models(ERA5, root)
     args = (ERA5, root, get_file_store(tmp_path / 'artifacts'), get_store(tmp_path / 'dem.zarr'))
-    assert apply.correct_store(*args, end=first) == 1
-    assert apply.correct_store(*args) == 1
-    assert apply.correct_store(*args) == 0
-    with open_dataset(root.store, ERA5.corrected_path(root)) as ds:
+    assert apply.correct_store(*args, end=first) == {'temp': 1, 'precip': 1}
+    assert apply.correct_store(*args) == {'temp': 1, 'precip': 1}
+    assert apply.correct_store(*args) == {'temp': 0, 'precip': 0}
+    with open_dataset(root.store, ERA5.corrected_path(root) + '/PRATE') as ds:
         assert ds.sizes['time'] == 2
         assert ds.PRATE_corr.attrs['units'] == 'mm/day'
     result = get_era5_data(
@@ -363,21 +378,20 @@ def test_correction_append_and_rebuild_resets_progress(
         variables=['TMP', 'TMP_corr', 'PRATE_corr'],
     )
     np.testing.assert_allclose(result[:, 0], [10, 8, 5])
-    # Losing either field forces both fields to be rebuilt from the first day.
-    del root[ERA5.correction_path]['TMP_corr']
-    assert apply.correct_store(*args) == 2
-    with open_dataset(root.store, ERA5.corrected_path(root)) as ds:
+    # Losing one field rebuilds only that field.
+    del root[ERA5.correction_path + '/TMP']['TMP_corr']
+    assert apply.correct_store(*args) == {'temp': 2, 'precip': 0}
+    with open_dataset(root.store, ERA5.corrected_path(root) + '/TMP') as ds:
         assert ds.sizes['time'] == 2
         np.testing.assert_allclose(ds.TMP_corr[:, 5, 5], [8, 8])
 
 
-@pytest.mark.usefixtures('stubbed_models')
-def test_cfs_correction_is_queryable_outside_former_region(tmp_path: Path):
+def test_cfs_correction_is_queryable_at_grid_corner(stubbed_models: Callable, tmp_path: Path):
     root, first = raw_store(tmp_path, CFS2)
-    assert (
-        apply.correct_store(CFS2, root, get_file_store(tmp_path), get_store(tmp_path / 'dem.zarr'))
-        == 2
-    )
+    stubbed_models(CFS2, root)
+    assert apply.correct_store(
+        CFS2, root, get_file_store(tmp_path), get_store(tmp_path / 'dem.zarr')
+    ) == {'temp': 2, 'precip': 2, 'forecast_temp': 0, 'forecast_precip': 0}
     result = get_cfs2_data(
         store=root.store,
         begin=first,
@@ -388,14 +402,31 @@ def test_cfs_correction_is_queryable_outside_former_region(tmp_path: Path):
     np.testing.assert_allclose(result[:, 0], [10, 8, 5])
 
 
-@pytest.mark.usefixtures('stubbed_models')
-def test_cfs_correction_resumes_across_missing_calendar_day(tmp_path: Path):
+def test_cfs_correction_resumes_across_missing_calendar_day(
+    stubbed_models: Callable, tmp_path: Path
+):
     root, first = raw_store(tmp_path, CFS2, day_offsets=(0, 2))
+    stubbed_models(CFS2, root)
     args = (CFS2, root, get_file_store(tmp_path), get_store(tmp_path / 'dem.zarr'))
-    assert apply.correct_store(*args, end=first) == 1
-    assert apply.correct_store(*args) == 1
-    assert apply.correct_store(*args) == 0
-    with open_dataset(root.store, CFS2.corrected_path(root)) as ds:
+    assert apply.correct_store(*args, end=first) == {
+        'temp': 1,
+        'precip': 1,
+        'forecast_temp': 0,
+        'forecast_precip': 0,
+    }
+    assert apply.correct_store(*args) == {
+        'temp': 1,
+        'precip': 1,
+        'forecast_temp': 0,
+        'forecast_precip': 0,
+    }
+    assert apply.correct_store(*args) == {
+        'temp': 0,
+        'precip': 0,
+        'forecast_temp': 0,
+        'forecast_precip': 0,
+    }
+    with open_dataset(root.store, CFS2.corrected_path(root) + '/TMP') as ds:
         np.testing.assert_array_equal(
             ds.time.to_numpy().astype('datetime64[D]'),
             [np.datetime64(first), np.datetime64(first + timedelta(days=2))],
@@ -411,11 +442,11 @@ def test_cfs_correction_resumes_across_missing_calendar_day(tmp_path: Path):
     assert np.isnan(result[:, 1]).all()
 
 
-@pytest.mark.usefixtures('stubbed_models')
-def test_correction_rejects_skipping_prepared_day(tmp_path: Path):
+def test_correction_rejects_skipping_prepared_day(stubbed_models: Callable, tmp_path: Path):
     root, first = raw_store(tmp_path, days=3)
+    stubbed_models(ERA5, root)
     args = (ERA5, root, get_file_store(tmp_path), get_store(tmp_path / 'dem.zarr'))
-    assert apply.correct_store(*args, end=first) == 1
+    assert apply.correct_store(*args, end=first) == {'temp': 1, 'precip': 1}
     with pytest.raises(ValueError, match='cannot skip prepared day 2020-01-02'):
         apply.correct_store(*args, begin=first + timedelta(days=2))
 
@@ -525,7 +556,6 @@ def test_temperature_application_matches_training_features(
 ):
     source, root, station, _ = cell_observations
     corrector = recording_corrector
-    assert corrector.climatology is not None
     rows = training._temp_features(
         training.sample_reanalysis(source, root, station, 'TMP', 1.0), corrector.climatology
     )
@@ -549,7 +579,6 @@ def test_precipitation_application_matches_training_features(
 ):
     source, root, station, _ = cell_observations
     corrector = recording_corrector
-    assert corrector.climatology is not None
     rows = training._precip_features(
         training.sample_reanalysis(source, root, station, 'PRATE', source.precip_to_mm),
         corrector.climatology,
@@ -707,60 +736,67 @@ def test_separate_training_and_apply_commands(
         '--artifacts',
         str(tmp_path / 'artifacts'),
     ]
-    main(
-        [
-            'correction',
-            'train',
-            *common,
-            '--stations',
-            str(stations),
-            '--coastline',
-            str(coastline_path),
-        ]
-    )
+    for name in ('temp', 'precip'):
+        main(
+            [
+                'correction',
+                'train',
+                *common,
+                '--only',
+                name,
+                '--stations',
+                str(stations),
+                '--coastline',
+                str(coastline_path),
+            ]
+        )
     main(['correction', 'apply', *common, '--dem', str(dem_path), '--end', first.isoformat()])
-    old_id = root[ERA5.correction_path].attrs['correction_artifact_id']
-    with open_dataset(root.store, ERA5.corrected_path(root)) as ds:
+    old_id = root[ERA5.correction_path + '/TMP'].attrs['correction_artifact_id']
+    with open_dataset(root.store, ERA5.corrected_path(root) + '/TMP') as ds:
         assert ds.sizes['time'] == 1
         assert np.isfinite(ds.TMP_corr).all()
         assert float(ds.TMP_corr.mean()) < 10
+    with open_dataset(root.store, 'correction/PRATE') as ds:
         assert np.isnan(ds.PRATE_corr[0, 1, 1])
     main(['correction', 'train', *common, '--stations', str(stations), '--only', 'temp'])
     main(['correction', 'apply', *common, '--dem', str(dem_path)])
-    assert root[ERA5.correction_path].attrs['correction_artifact_id'] != old_id
-    with open_dataset(root.store, ERA5.corrected_path(root)) as ds:
-        assert ds.sizes['time'] == 2  # Rebuilt from the first day with the new model pair.
+    assert root[ERA5.correction_path + '/TMP'].attrs['correction_artifact_id'] != old_id
+    with open_dataset(root.store, ERA5.corrected_path(root) + '/TMP') as ds:
+        assert ds.sizes['time'] == 2  # Rebuilt from the first day with the new temperature model.
 
 
-@pytest.mark.usefixtures('stubbed_models')
-def test_correction_rebuilds_after_reanalysis_repair(tmp_path: Path):
+def test_correction_rebuilds_after_reanalysis_repair(stubbed_models: Callable, tmp_path: Path):
     root, first = raw_store(tmp_path, CFS2, days=3)
+    stubbed_models(CFS2, root)
     args = (CFS2, root, get_file_store(tmp_path / 'artifacts'), get_store(tmp_path / 'dem.zarr'))
-    assert apply.correct_store(*args) == 3
+    assert apply.correct_store(*args) == {
+        'temp': 3,
+        'precip': 3,
+        'forecast_temp': 0,
+        'forecast_precip': 0,
+    }
     root[CFS2.group_path]['TMP'][1] = 20
-    correction = root[CFS2.correction_path]
+    correction = root[CFS2.correction_path + '/TMP']
     correction.attrs.update(
         source_changed_from=str(first + timedelta(days=1)), write_state='writing'
     )
-    assert apply.correct_store(*args) == 2
-    with open_dataset(root.store, CFS2.corrected_path(root)) as result:
+    assert apply.correct_store(*args) == {
+        'temp': 2,
+        'precip': 0,
+        'forecast_temp': 0,
+        'forecast_precip': 0,
+    }
+    with open_dataset(root.store, CFS2.corrected_path(root) + '/TMP') as result:
         np.testing.assert_array_equal(result.TMP_corr[0], 8)
         np.testing.assert_array_equal(result.TMP_corr[1], 18)
         np.testing.assert_array_equal(result.TMP_corr[2], 8)
-    assert 'source_changed_from' not in root[CFS2.correction_path].attrs
-    assert apply.correct_store(*args) == 0
-
-
-def test_old_artifacts_are_rejected_before_correction_is_deleted(tmp_path: Path):
-    root, first = raw_store(tmp_path)
-    artifacts = tmp_path / 'artifacts'
-    old_dir = artifacts / ERA5.name / 'temp'
-    old_dir.mkdir(parents=True)
-    with pytest.raises(ValueError, match='old or incomplete correction artifacts; retrain'):
-        apply.correct_store(
-            ERA5, root, get_file_store(artifacts), get_store(tmp_path / 'missing.zarr'), end=first
-        )
-    assert ERA5.correction_path not in root
+    assert 'source_changed_from' not in root[CFS2.correction_path + '/TMP'].attrs
+    assert apply.correct_store(*args) == {
+        'temp': 0,
+        'precip': 0,
+        'forecast_temp': 0,
+        'forecast_precip': 0,
+    }
 
 
 def test_filesystem_model_training_application_and_resume(
@@ -789,7 +825,10 @@ def test_filesystem_model_training_application_and_resume(
     monkeypatch.setitem(training._XGB_PARAMS, 'n_estimators', 8)
     stations[['elevation', 'slope_we', 'slope_sn']] = [150.0, 0.01, 0.02]
     original = stations.copy(deep=True)
-    training.build_artifacts(ERA5, root, stations, artifact_directory, coastline=coastline_path)
+    for name in ('temp', 'precip'):
+        training.build_artifacts(
+            ERA5, root, stations, artifact_directory, only=name, coastline=coastline_path
+        )
     pd.testing.assert_frame_equal(stations, original)
     coastline_sha256 = hashlib.sha256(coastline_path.read_bytes()).hexdigest()
     coastline_path.unlink()
@@ -798,23 +837,23 @@ def test_filesystem_model_training_application_and_resume(
     precip = PrecipCorrector(ERA5, fresh, None).load_artifacts()
     np.testing.assert_allclose(np.expm1(precip.log_dist_coast[:, 0]), 0, atol=0.5)
     assert (np.expm1(precip.log_dist_coast[:, -1]) > 50).all()
-    assert precip.climatology is not None
     assert precip.climatology.metadata['coastline_sha256'] == coastline_sha256
-    assert apply.correct_store(ERA5, root, fresh, terrain, end=first) == 1
-    assert apply.correct_store(ERA5, root, fresh, terrain) == 1
-    assert apply.correct_store(ERA5, root, fresh, terrain) == 0
-    with open_dataset(root.store, ERA5.corrected_path(root)) as ds:
+    assert apply.correct_store(ERA5, root, fresh, terrain, end=first) == {'temp': 1, 'precip': 1}
+    assert apply.correct_store(ERA5, root, fresh, terrain) == {'temp': 1, 'precip': 1}
+    assert apply.correct_store(ERA5, root, fresh, terrain) == {'temp': 0, 'precip': 0}
+    with open_dataset(root.store, ERA5.corrected_path(root) + '/TMP') as ds:
         corrected = ds.TMP_corr.to_numpy()
         assert ds.sizes['time'] == 2
         assert np.isfinite(ds.TMP_corr[0, 0, 0])
         assert float(ds.TMP_corr[0, 0, 0]) < 10
+    with open_dataset(root.store, 'correction/PRATE') as ds:
         assert np.isfinite(ds.PRATE_corr[0, 0, 0])
         assert np.isnan(ds.PRATE_corr[0, 1, 1])
     with fresh.child(ERA5.name, 'temp').open('model.joblib', 'wb') as stream:
         stream.write(b'interrupted retraining')
     with pytest.raises(ValueError, match='incomplete or modified correction artifacts'):
         apply.correct_store(ERA5, root, fresh, terrain)
-    with open_dataset(root.store, ERA5.corrected_path(root)) as ds:
+    with open_dataset(root.store, ERA5.corrected_path(root) + '/TMP') as ds:
         np.testing.assert_array_equal(ds.TMP_corr.to_numpy(), corrected)
 
 
@@ -841,7 +880,7 @@ def test_manifest_validates_filesystem_bundle(artifact_directory: FileStore, dam
     verify_manifest(directory, files)
     if damage == 'missing-manifest':
         directory.fs.rm(directory.child('manifest.json').root)
-        message = 'old or incomplete correction artifacts'
+        message = 'missing correction manifest'
     elif damage == 'missing-file':
         directory.fs.rm(directory.child('b.npz').root)
         message = 'incomplete or modified correction artifacts'
@@ -887,9 +926,8 @@ def test_failed_manifest_publication_keeps_previous_manifest(
         climatology.verify_manifest(directory, ('model.joblib',))
 
 
-@pytest.mark.usefixtures('stubbed_models')
 def test_correction_reads_each_source_chunk_once_across_time_blocks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stubbed_models: Callable, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     store = MemoryStore()
     latitudes, longitudes = np.arange(40, 84), np.arange(-6, 64)
@@ -913,6 +951,7 @@ def test_correction_reads_each_source_chunk_once_across_time_blocks(
     )
     write_batch(store, 'reanalysis/flx', prepare_dataset(raw, crs='EPSG:4326'))
     root = zarr.open_group(store, use_consolidated=False)
+    stubbed_models(CFS2, root)
     counts: Counter[str] = Counter()
     original_get = MemoryStore.get
     original_get_sync = MemoryStore.get_sync
@@ -932,12 +971,9 @@ def test_correction_reads_each_source_chunk_once_across_time_blocks(
     # Instrument the class so stores cloned by xarray retain the read counters.
     monkeypatch.setattr(MemoryStore, 'get', counted_get)
     monkeypatch.setattr(MemoryStore, 'get_sync', counted_get_sync)
-    assert (
-        apply.correct_store(
-            CFS2, root, get_file_store(tmp_path / 'artifacts'), get_store(tmp_path / 'dem.zarr')
-        )
-        == 130
-    )
+    assert apply.correct_store(
+        CFS2, root, get_file_store(tmp_path / 'artifacts'), get_store(tmp_path / 'dem.zarr')
+    ) == {'temp': 130, 'precip': 130, 'forecast_temp': 0, 'forecast_precip': 0}
     expected_reads = {
         f'reanalysis/flx/{var}/c/{time}/{lat}/{lon}': 1
         for var in ('TMP', 'PRATE')
@@ -946,19 +982,20 @@ def test_correction_reads_each_source_chunk_once_across_time_blocks(
         for lon in (0, 1, 2)
     }
     assert counts == expected_reads
-    with open_dataset(store, 'reanalysis/correction') as result:
+    with open_dataset(store, 'reanalysis/correction/TMP') as result:
         np.testing.assert_array_equal(result.time, dates.astype('datetime64[ns]'))
         np.testing.assert_array_equal(result.latitude, latitudes)
         np.testing.assert_array_equal(result.longitude, longitudes)
         np.testing.assert_array_equal(result.TMP_corr, values - 2)
+    with open_dataset(store, 'reanalysis/correction/PRATE') as result:
         np.testing.assert_allclose(result.PRATE_corr, values / 2, rtol=1e-6)
 
 
-@pytest.mark.usefixtures('stubbed_models')
 def test_apply_loads_terrain_once_and_shares_it_between_correctors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stubbed_models: Callable, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     root, first = raw_store(tmp_path)
+    stubbed_models(ERA5, root)
     shared = {'elevation': np.ones((2, 2), np.float32)}
     loaded = []
     used = []
@@ -982,25 +1019,34 @@ def test_apply_loads_terrain_once_and_shares_it_between_correctors(
     monkeypatch.setattr(apply.TemperatureCorrector, 'correct_grid', temp_correct)
     monkeypatch.setattr(apply.PrecipCorrector, 'correct_grid', precip_correct)
     store = get_store(tmp_path / 'unused-terrain.zarr')
-    assert apply.correct_store(ERA5, root, get_file_store(tmp_path), store, end=first) == 1
+    assert apply.correct_store(ERA5, root, get_file_store(tmp_path), store, end=first) == {
+        'temp': 1,
+        'precip': 1,
+    }
     assert loaded == [store]
     assert len(used) == 2
     assert all(value is shared for value in used)
 
 
-@pytest.mark.usefixtures('stubbed_models')
 def test_apply_does_not_load_terrain_without_pending_days(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stubbed_models: Callable, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     root, first = raw_store(tmp_path)
+    stubbed_models(ERA5, root)
     store = get_store(tmp_path / 'unused-terrain.zarr')
-    assert apply.correct_store(ERA5, root, get_file_store(tmp_path), store, end=first) == 1
+    assert apply.correct_store(ERA5, root, get_file_store(tmp_path), store, end=first) == {
+        'temp': 1,
+        'precip': 1,
+    }
 
     def unexpected_load(_store: Store, **_kwargs):
         pytest.fail('Terrain must not be loaded without pending days')
 
     monkeypatch.setattr(features, 'load_dem', unexpected_load)
-    assert apply.correct_store(ERA5, root, get_file_store(tmp_path), store, end=first) == 0
+    assert apply.correct_store(ERA5, root, get_file_store(tmp_path), store, end=first) == {
+        'temp': 0,
+        'precip': 0,
+    }
 
 
 def forecast_store(root: zarr.Group, first: date, *, temperature: float = 20.0) -> None:
@@ -1029,20 +1075,32 @@ def forecast_store(root: zarr.Group, first: date, *, temperature: float = 20.0) 
     write_batch(root.store, CFS2_FORECAST.path(root), prepare_dataset(ds, crs='EPSG:4326'))
 
 
-@pytest.mark.usefixtures('stubbed_models')
-def test_forecast_correction_uses_reanalysis_models_on_reanalysis_grid(tmp_path: Path):
+def test_forecast_correction_uses_reanalysis_models_on_reanalysis_grid(
+    stubbed_models: Callable, tmp_path: Path
+):
     root, first = raw_store(tmp_path, CFS2)
+    stubbed_models(CFS2, root)
     issue = first + timedelta(days=3)  # updated - CFS2_REANALYSIS_LAST_DATE_OFFSET
     forecast_store(root, issue)
     args = (root, get_file_store(tmp_path / 'artifacts'), get_store(tmp_path / 'dem.zarr'))
-    assert apply.correct_store(CFS2, *args) == 2
-    assert apply.correct_forecast(*args) == 3
-    assert apply.correct_forecast(*args) == 0  # Current issue and models: nothing to redo.
-    with open_dataset(root.store, CFS2_FORECAST.corrected_path(root)) as ds:
+    assert apply.correct_store(CFS2, *args) == {
+        'temp': 2,
+        'precip': 2,
+        'forecast_temp': 3,
+        'forecast_precip': 3,
+    }
+    assert apply.correct_store(CFS2, *args) == {
+        'temp': 0,
+        'precip': 0,
+        'forecast_temp': 0,
+        'forecast_precip': 0,
+    }  # Current issue and models: nothing to redo.
+    with open_dataset(root.store, CFS2_FORECAST.corrected_path(root) + '/TMP') as ds:
         lats, lons = CFS2.grid(root)
         np.testing.assert_array_equal(ds.latitude, lats)
         np.testing.assert_array_equal(ds.longitude, lons)
         np.testing.assert_allclose(ds.TMP_corr, 18)
+    with open_dataset(root.store, 'forecast/correction/PRATE') as ds:
         np.testing.assert_allclose(ds.PRATE_corr, 5, rtol=1e-6)
     result = get_cfs2_data(
         store=root.store,
@@ -1065,7 +1123,12 @@ def test_forecast_correction_uses_reanalysis_models_on_reanalysis_grid(tmp_path:
         variables=['TMP_corr'],
     )
     assert np.isnan(stale).all()
-    assert apply.correct_forecast(*args) == 3
+    assert apply.correct_store(CFS2, *args) == {
+        'temp': 0,
+        'precip': 0,
+        'forecast_temp': 3,
+        'forecast_precip': 3,
+    }
     fresh = get_cfs2_data(
         store=root.store,
         begin=issue + timedelta(days=1),
@@ -1158,25 +1221,28 @@ def test_cfs2_cli_applies_antimeridian_region_from_trained_models(
         ],
         configure_logging=False,
     )
-    main(
-        [
-            'correction',
-            'train',
-            'cfs2',
-            '--store',
-            str(weather),
-            '--stations',
-            str(stations_path),
-            '--artifacts',
-            str(artifacts),
-            '--cv-folds',
-            '0',
-            '--coastline',
-            str(coastline_path),
-            *bbox,
-        ],
-        configure_logging=False,
-    )
+    for name in ('temp', 'precip'):
+        main(
+            [
+                'correction',
+                'train',
+                'cfs2',
+                '--store',
+                str(weather),
+                '--only',
+                name,
+                '--stations',
+                str(stations_path),
+                '--artifacts',
+                str(artifacts),
+                '--cv-folds',
+                '0',
+                '--coastline',
+                str(coastline_path),
+                *bbox,
+            ],
+            configure_logging=False,
+        )
     coastline_path.unlink()
     main(
         [
@@ -1199,7 +1265,7 @@ def test_cfs2_cli_applies_antimeridian_region_from_trained_models(
         np.testing.assert_array_equal(result.longitude, expected_lons)
         np.testing.assert_allclose(result.elevation, 123)
     for source in (CFS2, CFS2_FORECAST):
-        with open_dataset(root.store, source.corrected_path(root)) as result:
+        with open_dataset(root.store, source.corrected_path(root) + '/TMP') as result:
             np.testing.assert_array_equal(result.latitude, expected_lats)
             np.testing.assert_array_equal(result.longitude, expected_lons)
             missing = np.argwhere(np.isnan(result.TMP_corr.to_numpy()))
@@ -1220,15 +1286,13 @@ def test_cfs2_cli_applies_antimeridian_region_from_trained_models(
     assert set(sampled['lon']) == {150, 180, 210}
 
 
-@pytest.mark.usefixtures('stubbed_models')
-def test_forecast_correction_without_forecast_is_noop(tmp_path: Path):
+def test_forecast_correction_without_forecast_is_noop(stubbed_models: Callable, tmp_path: Path):
     root, _ = raw_store(tmp_path, CFS2)
-    assert (
-        apply.correct_forecast(
-            root, get_file_store(tmp_path / 'artifacts'), get_store(tmp_path / 'dem.zarr')
-        )
-        == 0
+    stubbed_models(CFS2, root)
+    counts = apply.correct_store(
+        CFS2, root, get_file_store(tmp_path / 'artifacts'), get_store(tmp_path / 'dem.zarr')
     )
+    assert counts['forecast_temp'] == counts['forecast_precip'] == 0
     assert CFS2_FORECAST.correction_path not in root
 
 
@@ -1258,9 +1322,16 @@ def test_training_writes_cross_validated_quality_report(
     root, first = raw_store(tmp_path)
     artifacts = get_file_store(tmp_path / 'artifacts')
     monkeypatch.setitem(training._XGB_PARAMS, 'n_estimators', 8)
-    training.build_artifacts(
-        ERA5, root, station_frame(first), artifacts, coastline=coastline_path, cv_folds=3
-    )
+    for name in ('temp', 'precip'):
+        training.build_artifacts(
+            ERA5,
+            root,
+            station_frame(first),
+            artifacts,
+            only=name,
+            coastline=coastline_path,
+            cv_folds=3,
+        )
     report = json.loads((tmp_path / 'artifacts' / 'era5' / quality.REPORT_JSON).read_text())
     assert report['source'] == 'era5'
     temp = report['temp']
@@ -1338,7 +1409,7 @@ def test_cfs2_training_reports_forecast_shift_next_to_reanalysis(
     assert 'Forecast errors are not evaluated' in markdown
 
 
-def test_forecast_correction_on_download_requires_artifacts_and_dem(
+def test_download_requires_dem_before_fetching_weather_for_temperature(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     from weatheasy import download
@@ -1349,6 +1420,9 @@ def test_forecast_correction_on_download_requires_artifacts_and_dem(
         download, 'download_cfs2_data', lambda *args, **kwargs: calls.append((args, kwargs))
     )
     store = ['download', 'cfs2', '--store', str(tmp_path / 'cfs2.zarr')]
-    with pytest.raises(ValueError, match='requires both --artifacts and --dem'):
+    manifest = tmp_path / 'artifacts' / 'cfs2' / 'temp' / 'manifest.json'
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{}')
+    with pytest.raises(ValueError, match='require --dem'):
         main([*store, '--artifacts', str(tmp_path / 'artifacts')])
     assert not calls  # Rejected before the long download starts.

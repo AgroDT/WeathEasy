@@ -138,7 +138,7 @@ def _add_download(groups: _SubParsersAction[ArgumentParser]) -> None:
             ),
             formatter_class=ArgumentDefaultsHelpFormatter,
         )
-        sub.set_defaults(handler=f'download_{source}')
+        sub.set_defaults(handler='download_cmip6' if source == 'cmip6' else 'download_reanalysis')
         _store(sub, source=source)
         sub.add_argument('--proxy', metavar='URL', help='proxy URL for weather source requests')
         sub.add_argument(
@@ -161,8 +161,10 @@ def _add_download(groups: _SubParsersAction[ArgumentParser]) -> None:
         )
         if source in ('era5', 'cfs2'):
             sub.add_argument(
-                '--agro-artifacts', help='apply validated daily weather models after ingest'
+                '--artifacts', help='apply published models from this directory after download'
             )
+            sub.add_argument('--dem', help='prepared terrain for temp and precip correction')
+            _only(sub)
         if source == 'cfs2':
             sub.add_argument(
                 '--reanalysis-recheck-days',
@@ -170,12 +172,6 @@ def _add_download(groups: _SubParsersAction[ArgumentParser]) -> None:
                 default=30,
                 help='recheck incomplete reanalysis days within this many past days; 0 disables',
             )
-            sub.add_argument(
-                '--artifacts',
-                help='correction model directory or s3:// URI; '
-                'when set, the downloaded forecast is bias-corrected (requires --dem)',
-            )
-            sub.add_argument('--dem', help='DEM Zarr path or s3:// URI for forecast correction')
         if source == 'era5':
             sub.add_argument(
                 '--bbox',
@@ -243,6 +239,14 @@ def _correction_sources(parser: ArgumentParser, *, bbox: bool) -> Iterator[Argum
         yield sub
 
 
+def _only(parser: ArgumentParser) -> None:
+    parser.add_argument(
+        '--only',
+        choices=tuple(const.CORRECTION_FIELDS),
+        help='select one model; omit to train all or apply all published models',
+    )
+
+
 def _add_correction(groups: _SubParsersAction[ArgumentParser]) -> None:
     correction = groups.add_parser(
         'correction',
@@ -291,10 +295,9 @@ def _add_correction(groups: _SubParsersAction[ArgumentParser]) -> None:
 
     train = actions.add_parser(
         'train',
-        help='train temperature and precipitation correction models',
+        help='train daily weather correction models',
         description=(
-            'Train correction models from prepared weather and station '
-            'observations enriched by prepare-stations.'
+            'Train daily models. Only temp and precip need terrain-enriched observations.'
         ),
     )
     train.set_defaults(handler='correction_train')
@@ -311,25 +314,33 @@ def _add_correction(groups: _SubParsersAction[ArgumentParser]) -> None:
         sub.add_argument(
             '--stations',
             required=True,
-            help='station Parquet with prepared terrain features, local path or s3:// URI',
+            help='station Parquet, local path or s3:// URI',
         )
-        sub.add_argument(
-            '--only',
-            choices=('temp', 'precip'),
-            help='train only the selected model; omitted trains both',
-        )
+        _only(sub)
+        for name, value in (
+            ('train-begin', '2000-01-01'),
+            ('train-end', '2019-12-31'),
+            ('test-begin', '2020-01-01'),
+            ('test-end', '2025-12-31'),
+        ):
+            sub.add_argument(
+                '--' + name,
+                type=date.fromisoformat,
+                default=value,
+                help='inclusive date for tmin, tmax, wind, rh and dpt',
+            )
         sub.add_argument(
             '--cv-folds',
             type=int,
             default=5,
-            help='station-grouped folds for the quality report; 0 skips the scores',
+            help='station-grouped folds for temp and precip; 0 skips the scores',
         )
 
     apply = actions.add_parser(
         'apply',
-        help='append corrected temperature and precipitation to the weather store',
+        help='append corrected daily weather to the store',
         description=(
-            'Apply trained models with terrain from prepare-dem and write '
+            'Apply published models and write '
             'corrected fields to the weather store. Resume after the last corrected day.'
         ),
     )
@@ -338,11 +349,8 @@ def _add_correction(groups: _SubParsersAction[ArgumentParser]) -> None:
         sub.add_argument(
             '--artifacts', default='artifacts', help='trained model directory or s3:// URI'
         )
-        sub.add_argument(
-            '--dem',
-            required=True,
-            help='terrain from prepare-dem for this weather source, Zarr path or s3:// URI',
-        )
+        _only(sub)
+        sub.add_argument('--dem', help='prepared terrain required for temp and precip')
         sub.add_argument(
             '--begin',
             type=date.fromisoformat,
@@ -420,28 +428,15 @@ def _add_emdna(groups: _SubParsersAction[ArgumentParser]) -> None:
 
 
 def _add_agro(groups: _SubParsersAction[ArgumentParser]) -> None:
-    agro = groups.add_parser('agro', help='train daily weather models and compare agroclimate')
+    agro = groups.add_parser('agro', help='calculate and compare agroclimate summaries')
     actions = agro.add_subparsers(required=True)
-    for action in ('train', 'apply', 'compare', 'point'):
+    for action in ('compare', 'point'):
         sub = actions.add_parser(action)
         sub.set_defaults(handler='agro_' + action)
         sub.add_argument('source', choices=('era5', 'cfs2'))
         _store(sub, required=True)
-        if action in ('train', 'apply'):
-            sub.add_argument('--artifacts', required=True)
-        if action == 'train':
-            sub.add_argument('--stations', required=True, help='station observations Parquet')
-            sub.add_argument('--only', choices=('TMIN', 'TMAX', 'WIND', 'RH', 'DPT'))
-            for name, value in (
-                ('train-begin', '2000-01-01'),
-                ('train-end', '2019-12-31'),
-                ('test-begin', '2020-01-01'),
-                ('test-end', '2025-12-31'),
-            ):
-                sub.add_argument('--' + name, type=date.fromisoformat, default=value)
-        if action in ('compare', 'point'):
-            sub.add_argument('begin', type=date.fromisoformat)
-            sub.add_argument('end', type=date.fromisoformat)
+        sub.add_argument('begin', type=date.fromisoformat)
+        sub.add_argument('end', type=date.fromisoformat)
         if action == 'compare':
             sub.add_argument('--boundary', required=True, type=Path, help='Russia WGS84 GeoJSON')
             sub.add_argument('--dem', help='prepared elevation Zarr for national ET0')

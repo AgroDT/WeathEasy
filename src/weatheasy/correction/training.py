@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
 
 import joblib
@@ -20,7 +20,7 @@ import xarray as xr
 import xgboost as xgb
 from sklearn.model_selection import GroupKFold
 
-from . import features, quality
+from . import agro, features, quality
 from .climatology import (
     PRECIP_FILES,
     TEMP_FILES,
@@ -39,6 +39,7 @@ from .precip import (
 )
 from .sources import FORECASTS
 from .temperature import CORRECTION_THRESHOLD, FEATURE_COLS
+from weatheasy import const
 from weatheasy.storage import StorageError, open_dataset, select_point
 
 
@@ -383,14 +384,8 @@ def build_precip_artifacts(
     climate.metadata['training_id'] = uuid.uuid4().hex
     climate.metadata['coastline_sha256'] = coastline.sha256
     climate.save(out)
-    with out.open('clf.joblib', 'wb') as stream:
-        joblib.dump(clf, stream)
-    with out.open('reg.joblib', 'wb') as stream:
-        joblib.dump(reg, stream)
-    with out.open('fallback_clf.joblib', 'wb') as stream:
-        joblib.dump(fallback_clf, stream)
-    with out.open('fallback_reg.joblib', 'wb') as stream:
-        joblib.dump(fallback_reg, stream)
+    with out.write_atomic('model.joblib') as stream:
+        joblib.dump((clf, reg, fallback_clf, fallback_reg), stream)
     with out.open('train_coords.npy', 'wb') as stream:
         np.save(stream, train_coords)
     with out.open('log_dist_coast.npy', 'wb') as stream:
@@ -497,8 +492,10 @@ def build_artifacts(
     coastline: Path | None = None,
     cv_folds: int = CV_FOLDS,
     dem_store: Store | None = None,
+    train: tuple[date, date] = agro.TRAIN,
+    test: tuple[date, date] = agro.TEST,
 ) -> None:
-    """Train and write both correctors' artifacts for ``source`` (or just one).
+    """Train selected daily models and publish their quality reports.
 
     Each trained corrector also updates ``<source>/quality_report.json`` and the
     combined ``quality_report.md`` at the artifact root. ``cv_folds=0`` skips the
@@ -510,6 +507,16 @@ def build_artifacts(
             msg = 'Precipitation training requires --coastline PATH'
             raise ValueError(msg)
         coast = Coastline.load(coastline)
+    fields = [const.CORRECTION_FIELDS[only]] if only else list(const.CORRECTION_FIELDS.values())
+    seasonal = [field for field in fields if field in agro.TARGETS]
+    if seasonal and not train[0] <= train[1] < test[0] <= test[1]:
+        msg = 'Training and test must be ordered and disjoint'
+        raise ValueError(msg)
+    for field in seasonal:
+        path = source.for_field(field).path(root)
+        if field not in root.get_group(source.for_field(field).group_path):
+            msg = f'{path}: daily source field {field} is absent'
+            raise ValueError(msg)
     if only in (None, 'temp'):
         build_temp_artifacts(
             source, root, observations, artifacts, cv_folds=cv_folds, dem_store=dem_store
@@ -523,6 +530,38 @@ def build_artifacts(
             coastline=coast,
             cv_folds=cv_folds,
             dem_store=dem_store,
+        )
+
+    for field in seasonal:
+        metadata = agro.train_field(
+            source.for_field(field), root, artifacts, observations, field, train=train, test=test
+        )
+        scores = metadata.pop('validation')
+        section = field.lower() if metadata['accepted'] else field.lower() + '_candidate'
+        quality.update_report(
+            artifacts,
+            source.name,
+            section,
+            {
+                **metadata,
+                'raw': scores['raw'],
+                'corrected': scores['ml'],
+                'baseline': scores['monthly'],
+                'station_days': scores['raw']['station_days'],
+                'stations': scores['raw']['stations'],
+                'monthly': {
+                    month: {
+                        'raw': values['raw'],
+                        'corrected': values['ml'],
+                        'baseline': values['monthly'],
+                        'station_days': values['raw']['station_days'],
+                    }
+                    for month, values in scores['monthly_metrics'].items()
+                },
+            },
+        )
+        _LOG.info(
+            '%s %s: %s', source.name, field, 'accepted' if metadata['accepted'] else 'candidate'
         )
 
 

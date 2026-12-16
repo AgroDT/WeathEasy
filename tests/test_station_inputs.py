@@ -12,7 +12,18 @@ from weatheasy.file_storage import get_file_store
 @pytest.mark.parametrize(
     ('only', 'values'),
     [
-        (None, ['temperature', 'precipitation']),
+        (
+            None,
+            [
+                'temperature',
+                'precipitation',
+                'Tmin_C',
+                'Tmax_C',
+                'wind_spd_ms',
+                'rh_pct',
+                'dewpoint_C',
+            ],
+        ),
         ('temp', ['temperature']),
         ('precip', ['precipitation']),
     ],
@@ -47,10 +58,11 @@ def test_training_reads_required_fields(
         coastline: Path | None,
         cv_folds: int,
         dem_store: object,
+        **_periods,
     ):
         assert cv_folds == 5
         assert dem_store is None
-        assert coastline is None
+        assert coastline == path.with_suffix('.geojson')
         captured.append((stations, only))
 
     monkeypatch.setattr(correction_train.training, 'build_artifacts', build_artifacts)
@@ -61,7 +73,11 @@ def test_training_reads_required_fields(
             stations=str(path),
             source='era5',
             bbox=None,
-            coastline=None,
+            coastline=path.with_suffix('.geojson'),
+            train_begin=correction_train.agro.TRAIN[0],
+            train_end=correction_train.agro.TRAIN[1],
+            test_begin=correction_train.agro.TEST[0],
+            test_end=correction_train.agro.TEST[1],
             only=only,
             cv_folds=5,
             dem=None,

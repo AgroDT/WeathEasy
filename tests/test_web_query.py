@@ -76,7 +76,9 @@ def prepared_store(source: str) -> tuple[str, RecordingStore, list[str]]:
         write_batch(
             store, 'forecast/flx', dataset[[temperature, precipitation]].isel(time=slice(1, None))
         )
-        write_batch(store, 'reanalysis/correction', dataset[['PRATE_corr']].isel(time=slice(0, 1)))
+        write_batch(
+            store, 'reanalysis/correction/PRATE', dataset[['PRATE_corr']].isel(time=slice(0, 1))
+        )
         set_group_attrs(store, '', updated='2020-03-04')  # Forecast starts March 1.
         zarr.open_group(store, path='reanalysis/pgb', mode='a')
         humidity = dataset[[temperature]].rename({temperature: 'RH'})
@@ -85,7 +87,7 @@ def prepared_store(source: str) -> tuple[str, RecordingStore, list[str]]:
         write_batch(store, 'forecast/pgb', humidity.isel(time=slice(1, None)))
     elif source == 'era5':
         write_batch(store, 'daily', dataset[[temperature, precipitation]])
-        write_batch(store, 'correction', dataset[['PRATE_corr']])
+        write_batch(store, 'correction/PRATE', dataset[['PRATE_corr']])
     else:
         for variable in fields:
             write_batch(store, variable, dataset[[variable]])
@@ -314,9 +316,9 @@ async def test_cfs2_forecast_correction_is_served_only_for_current_issue(issue: 
             corrected = forecast[['PRATE']].rename({'PRATE': 'PRATE_corr'}).load()
         corrected['PRATE_corr'] = corrected['PRATE_corr'] * 0 + 900
         corrected.PRATE_corr.attrs['units'] = 'mm/day'
-        write_batch(store, 'forecast/correction', prepare_dataset(corrected, crs='EPSG:4326'))
+        write_batch(store, 'forecast/correction/PRATE', prepare_dataset(corrected, crs='EPSG:4326'))
         issued = '2020-03-04' if issue == 'current' else '2020-03-03'
-        set_group_attrs(store, 'forecast/correction', forecast_updated=issued)
+        set_group_attrs(store, 'forecast/correction/PRATE', forecast_updated=issued)
     query = make_query(['PRATE_corr'])
     actual = await make_repository(source, store).read(query)
     forecast = [900, 900] if issue == 'current' else [np.nan, np.nan]

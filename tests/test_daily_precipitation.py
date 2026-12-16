@@ -129,7 +129,7 @@ def test_raw_and_corrected_precipitation_have_same_units(tmp_path: Path, source:
     corrected['PRATE_corr'][:] = 12
     corrected.PRATE_corr.attrs['units'] = 'mm/day'
     correction_path = 'reanalysis/correction' if source == 'cfs2' else 'correction'
-    write_batch(root.store, correction_path, corrected)
+    write_batch(root.store, correction_path + '/PRATE', corrected)
     getter = get_cfs2_data if source == 'cfs2' else get_era5_data
     values = getter(
         store=root.store,

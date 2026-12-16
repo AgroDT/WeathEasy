@@ -1,12 +1,12 @@
-"""Train and publish the five additional daily weather corrections."""
+"""Seasonal residual models for daily weather variables."""
 
 from __future__ import annotations
 
 import hashlib
 import io
-import json
+from dataclasses import dataclass
 from datetime import date
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any
 
 import joblib
 import numpy as np
@@ -14,27 +14,15 @@ import pandas as pd
 import sklearn
 import xarray as xr
 from sklearn.ensemble import HistGradientBoostingRegressor
-from xarray.coding.times import decode_cf_datetime
 
-from weatheasy.storage import (
-    StorageError,
-    delete_group,
-    group_attrs,
-    group_exists,
-    last_date,
-    open_dataset,
-    prepare_dataset,
-    recover_group,
-    select_point,
-    set_group_attrs,
-    truncate_group,
-    write_batches,
-)
+from .climatology import read_manifest, write_manifest
+from weatheasy.storage import StorageError, open_dataset, select_point
 
 
 if TYPE_CHECKING:
     from zarr import Group
 
+    from .sources import Source
     from weatheasy.file_storage import FileStore
 
 TARGETS = {
@@ -56,17 +44,6 @@ MODEL_PARAMS = {
     'early_stopping': False,
     'random_state': 42,
 }
-
-
-def raw_group(source: str, field: str) -> str:
-    if source == 'era5':
-        return 'daily'
-    return 'reanalysis/pgb' if field == 'RH' else 'reanalysis/flx'
-
-
-def corrected_group(source: str, field: str) -> str:
-    base = 'agro_correction' if source == 'era5' else 'reanalysis/agro_correction'
-    return f'{base}/{field}'
 
 
 def features(raw: np.ndarray, days: np.ndarray) -> np.ndarray:
@@ -158,7 +135,7 @@ def _metrics(frame: pd.DataFrame, column: str) -> dict:
 
 
 def train_field(
-    source: str,
+    source: Source,
     root: Group,
     artifacts: FileStore,
     station_rows: pd.DataFrame,
@@ -167,9 +144,6 @@ def train_field(
     train: tuple[date, date] = TRAIN,
     test: tuple[date, date] = TEST,
 ) -> dict:
-    if not train[0] <= train[1] < test[0] <= test[1]:
-        msg = 'Training and test must be ordered and disjoint'
-        raise ValueError(msg)
     target, unit = TARGETS[field]
     required = ['station_id', 'date', 'lat', 'lon', target]
     obs = station_rows[required].rename(columns={target: 'observed'}).dropna().copy()
@@ -179,10 +153,8 @@ def train_field(
     if obs.duplicated(['station_id', 'date']).any():
         msg = f'{target}: duplicate station/date observations'
         raise ValueError(msg)
-    with open_dataset(root.store, raw_group(source, field)) as ds:
-        if field not in ds:
-            msg = f'{source}: daily source field {field} is absent'
-            raise ValueError(msg)
+    with open_dataset(root.store, source.path(root)) as raw:
+        ds = source.subset(raw)
         paired = _sample(ds, field, obs)
     fit = paired.loc[paired['date'].between(pd.Timestamp(train[0]), pd.Timestamp(train[1]))].copy()
     check = paired.loc[paired['date'].between(pd.Timestamp(test[0]), pd.Timestamp(test[1]))].copy()
@@ -222,7 +194,8 @@ def train_field(
     ) and validation_years == list(range(test[0].year, test[1].year + 1))
     artifact = {
         'model': model,
-        'source': source,
+        'source': source.name,
+        'bbox': source.bbox,
         'field': field,
         'features': FEATURES,
         'units': unit,
@@ -237,90 +210,51 @@ def train_field(
         'validation_years': validation_years,
         'sklearn_version': sklearn.__version__,
     }
-    directory = artifacts.child(source, 'agro')
-    stem = field if artifact['accepted'] else f'{field}.candidate'
-    with directory.write_atomic(f'{stem}.joblib') as stream:
+    directory = artifacts.child(source.name, field.lower())
+    if not artifact['accepted']:
+        directory = directory.child('candidate')
+    with directory.write_atomic('model.joblib') as stream:
         joblib.dump(artifact, stream)
-    with directory.write_atomic(f'{stem}.json') as stream:
-        metadata = {k: v for k, v in artifact.items() if k != 'model'}
-        stream.write(json.dumps(metadata, indent=2, allow_nan=False).encode())
-    return metadata
+    write_manifest(directory, ('model.joblib',))
+    return {key: value for key, value in artifact.items() if key != 'model'}
 
 
-def _blocks(ds: xr.Dataset, artifact: dict, indices: np.ndarray, digest: str):
-    field = artifact['field']
-    for index in indices:
-        sample = (
-            ds[field].isel(time=slice(index, index + 1)).transpose('time', 'latitude', 'longitude')
-        )
-        raw = sample.to_numpy()
-        stamp = sample.time.to_numpy()[0].astype('datetime64[D]')
-        corrected = model_predict(
-            artifact['model'], field, raw.ravel(), np.full(raw.size, stamp)
-        ).reshape(raw.shape)
-        output = sample.copy(data=corrected).rename(field + '_corr').to_dataset()
-        output[field + '_corr'].attrs = dict(sample.attrs)
-        output = prepare_dataset(output, crs=ds.rio.crs)
-        output.attrs['agro_model_id'] = digest
-        yield output
+@dataclass
+class SeasonalCorrector:
+    model: Any
+    field: str
+    artifact_id: str
+    source: Source
 
-
-def apply_pending(source: str, root: Group, artifacts: FileStore) -> dict[str, int]:  # noqa: C901
-    """Publish accepted models after ingest. Committed dates are incrementally reused."""
-    directory = artifacts.child(source, 'agro')
-    counts = {}
-    for field in TARGETS:
-        name = f'{field}.joblib'
-        if not directory.exists(name):
-            continue
-        with directory.open(name) as stream:
+    @classmethod
+    def load(cls, source: Source, artifacts: FileStore, field: str) -> SeasonalCorrector:
+        directory = artifacts.child(source.name, field.lower())
+        hashes = read_manifest(directory, ('model.joblib',))
+        with directory.open('model.joblib') as stream:
             payload = stream.read()
-        artifact = joblib.load(io.BytesIO(payload))
-        if (artifact['source'], artifact['field'], tuple(artifact['features'])) != (
-            source,
-            field,
-            FEATURES,
-        ):
-            msg = f'Incompatible artifact {name}'
-            raise ValueError(msg)
-        path = corrected_group(source, field)
-        if not artifact['accepted']:
-            continue
         digest = hashlib.sha256(payload).hexdigest()
-        frontier = None
-        if group_exists(root.store, path):
-            attrs = group_attrs(root.store, path)
-            if attrs.get('agro_model_id') not in (None, digest):
-                delete_group(root.store, path)
-            else:
-                if attrs.get('write_state') != 'complete':
-                    recover_group(root.store, path)
-                frontier = last_date(root.store, path)
-                changed = attrs.get('source_changed_from')
-                if changed is not None and frontier is not None and str(frontier) >= changed:
-                    group = root.get_group(path)
-                    count = cast('int', group.attrs['committed_length'])
-                    axis = group.get_array('time')
-                    days = decode_cf_datetime(
-                        axis[:count],
-                        cast('str', axis.attrs['units']),
-                        cast('str', axis.attrs['calendar']),
-                    )
-                    keep = int(np.searchsorted(days, np.datetime64(changed)))
-                    truncate_group(root.store, path, keep)
-                    frontier = last_date(root.store, path)
-                if changed is not None:
-                    set_group_attrs(root.store, path, source_changed_from=None)
-        with open_dataset(root.store, raw_group(source, field)) as ds:
-            times = ds.time.to_numpy().astype('datetime64[D]')
-            indices = (
-                np.flatnonzero(times > np.datetime64(frontier))
-                if frontier
-                else np.arange(len(times))
-            )
-            # Match storage's 128-day commits without keeping grids in memory.
-            for block in np.split(indices, np.flatnonzero(np.diff(indices // 128)) + 1):
-                if block.size:
-                    write_batches(root.store, path, _blocks(ds, artifact, block, digest))
-            counts[field] = len(indices)
-    return counts
+        if digest != hashes['model.joblib']:
+            msg = f'{directory.root}: modified correction model; retrain'
+            raise ValueError(msg)
+        artifact = joblib.load(io.BytesIO(payload))
+        if not artifact['accepted'] or (
+            artifact['source'],
+            artifact['field'],
+            tuple(artifact['features']),
+            artifact['units'],
+        ) != (source.name, field, FEATURES, TARGETS[field][1]):
+            msg = f'Incompatible {source.name} model for {field}'
+            raise ValueError(msg)
+        return cls(
+            artifact['model'],
+            field,
+            digest,
+            source.with_bbox(artifact['bbox']),
+        )
+
+    def correct_grid(
+        self, day: date, raw: np.ndarray, lats: np.ndarray, lons: np.ndarray
+    ) -> dict[str, np.ndarray]:
+        days = np.full(raw.size, np.datetime64(day))
+        corrected = model_predict(self.model, self.field, raw.ravel(), days)
+        return {'corrected': corrected.reshape(len(lats), len(lons))}

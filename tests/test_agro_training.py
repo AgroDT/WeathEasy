@@ -9,7 +9,9 @@ import zarr
 from zarr.abc.store import Store
 
 from weatheasy.agro_summary import compare_russia, point_summary
-from weatheasy.correction.agro import apply_pending, train_field
+from weatheasy.correction.agro import train_field
+from weatheasy.correction.apply import correct_store
+from weatheasy.correction.sources import ERA5
 from weatheasy.file_storage import get_file_store
 from weatheasy.storage import get_store, open_dataset, prepare_dataset, write_batch
 
@@ -23,7 +25,7 @@ def _write(store: Store, path: str, days: pd.DatetimeIndex, name: str, value: fl
     write_batch(store, path, prepare_dataset(dataset, crs='EPSG:4326'))
 
 
-def test_agro_train_and_incremental_apply(tmp_path: Path):
+def test_seasonal_wind_training_and_incremental_application(tmp_path: Path):
     store = get_store(tmp_path / 'weather.zarr')
     artifacts = get_file_store(tmp_path / 'models')
     days = pd.date_range('2019-12-01', '2020-01-31')
@@ -39,7 +41,7 @@ def test_agro_train_and_incremental_apply(tmp_path: Path):
         }
     )
     info = train_field(
-        'era5',
+        ERA5,
         root,
         artifacts,
         obs,
@@ -49,20 +51,20 @@ def test_agro_train_and_incremental_apply(tmp_path: Path):
     )
     assert info['accepted']
     assert info['validation']['ml']['bias'] == 0
-    assert apply_pending('era5', root, artifacts) == {'WIND': len(days)}
-    assert apply_pending('era5', root, artifacts) == {'WIND': 0}
+    assert correct_store(ERA5, root, artifacts) == {'wind': len(days)}
+    assert correct_store(ERA5, root, artifacts) == {'wind': 0}
     with open_dataset(store, 'daily') as raw:
         np.testing.assert_array_equal(raw.WIND, 5)
-    with open_dataset(store, 'agro_correction/WIND') as corrected:
+    with open_dataset(store, 'correction/WIND') as corrected:
         np.testing.assert_array_equal(corrected.WIND_corr, 3)
 
     later = pd.date_range('2020-02-01', periods=2)
     _write(store, 'daily', later, 'WIND', 5)
-    assert apply_pending('era5', root, artifacts) == {'WIND': 2}
+    assert correct_store(ERA5, root, artifacts) == {'wind': 2}
 
     rejected = obs.assign(wind_spd_ms=5.0)
     candidate = train_field(
-        'era5',
+        ERA5,
         root,
         artifacts,
         rejected,
@@ -71,10 +73,10 @@ def test_agro_train_and_incremental_apply(tmp_path: Path):
         test=(date(2020, 1, 1), date(2020, 1, 31)),
     )
     assert not candidate['accepted']
-    assert artifacts.child('era5', 'agro').exists('WIND.candidate.joblib')
+    assert artifacts.child('era5', 'wind', 'candidate').exists('model.joblib')
     _write(store, 'daily', pd.date_range('2020-02-03', periods=1), 'WIND', 5)
-    assert apply_pending('era5', root, artifacts) == {'WIND': 1}
-    with open_dataset(store, 'agro_correction/WIND') as corrected:
+    assert correct_store(ERA5, root, artifacts) == {'wind': 1}
+    with open_dataset(store, 'correction/WIND') as corrected:
         np.testing.assert_array_equal(corrected.WIND_corr, 3)
 
 
@@ -102,7 +104,7 @@ def test_agro_period_uses_paired_cells_and_preserves_input(tmp_path: Path):
     for name in fields:
         daily[name].attrs['units'] = units[name]
     write_batch(store, 'daily', prepare_dataset(daily, crs='EPSG:4326'))
-    _write(store, 'agro_correction/WIND', days, 'WIND_corr', 3)
+    _write(store, 'correction/WIND', days, 'WIND_corr', 3)
     dem = get_store(tmp_path / 'elevation.zarr')
     xr.Dataset(
         {'elevation': (('latitude', 'longitude'), np.full((2, 2), 150.0))},

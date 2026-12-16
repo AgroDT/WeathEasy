@@ -811,7 +811,7 @@ def test_cfs2_rechecks_only_marked_days_and_waits_for_complete_day(  # noqa: C90
     for kind, variable in (('flx', 'TMP'), ('pgb', 'RH')):
         with open_dataset(store, f'reanalysis/{kind}') as saved:
             assert np.isnan(saved[variable][1]).all()  # Outside the recheck window.
-            assert np.isnan(saved[variable][3]).all()  # Unmarked legacy gap inside the window.
+            assert np.isnan(saved[variable][3]).all()  # Unmarked gap inside the window.
             np.testing.assert_array_equal(saved[variable][4], 49)
             assert np.isnan(saved[variable][5, 0, 0])  # Preserve partial spatial gaps.
             assert saved[variable][5, 1, 1] == 59

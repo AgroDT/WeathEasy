@@ -9,7 +9,7 @@ features; the prediction is suppressed where the seasonal bias is small.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import joblib
 import numpy as np
@@ -55,10 +55,10 @@ class TemperatureCorrector:
         self.dir = artifacts.child(source.model.name, 'temp')
         self.terrain = terrain
         self.model: Any = None
-        self.climatology: Climatology | None = None
-        self.seasonal_bias: dict[int, NDArray[np.float32]] | None = None
-        self.grid_lats: NDArray[np.float32] | None = None
-        self.grid_lons: NDArray[np.float32] | None = None
+        self.climatology: Climatology
+        self.seasonal_bias: dict[int, NDArray[np.float32]]
+        self.grid_lats: NDArray[np.float32]
+        self.grid_lons: NDArray[np.float32]
 
     def load_artifacts(self) -> TemperatureCorrector:
         verify_manifest(self.dir, TEMP_FILES)
@@ -79,19 +79,14 @@ class TemperatureCorrector:
 
     @property
     def artifact_id(self) -> str:
-        if self.climatology is None:
-            msg = 'Temperature artifacts not loaded'
-            raise RuntimeError(msg)
         return str(self.climatology.metadata['training_id'])
 
     def correct(self, root: zarr.Group, day: date) -> dict[str, NDArray[np.float32]]:
         climate = self.climatology
-        grid = (
-            (climate.lats, climate.lons)
-            if self.source.name == 'cfs2' and climate is not None
-            else None
-        )
+        grid = (climate.lats, climate.lons) if self.source.name == 'cfs2' else None
         data = self.source.read_day(root, self.source.temp_var, day, grid=grid)
+        if grid is None:
+            climate.require_grid(data[1], data[2])
         return self.correct_grid(day, *data)
 
     def correct_grid(
@@ -101,23 +96,9 @@ class TemperatureCorrector:
         lats: NDArray[np.float32],
         lons: NDArray[np.float32],
     ) -> dict[str, NDArray[np.float32]]:
-        if (
-            self.model is None
-            or self.climatology is None
-            or self.seasonal_bias is None
-            or self.grid_lats is None
-            or self.grid_lons is None
-        ):
-            msg = 'Artifacts not loaded; call load_artifacts() first'
-            raise RuntimeError(msg)
-
-        self.climatology.require_grid(lats, lons)
         monthly_mean = self.climatology.mean[day.month - 1]
         anomaly = (grid - monthly_mean).astype(np.float32)
-        if self.terrain is None:
-            msg = 'Prepared terrain has not been loaded'
-            raise RuntimeError(msg)
-        elev, slope_we, slope_sn = features.flat_dem(self.terrain)
+        elev, slope_we, slope_sn = features.flat_dem(cast('features.Dem', self.terrain))
         seasonal = features.seasonal_field(
             self.seasonal_bias,
             self.grid_lats,

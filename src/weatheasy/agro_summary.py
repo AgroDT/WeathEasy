@@ -12,6 +12,7 @@ from affine import Affine
 from rasterio.coords import BoundingBox
 from rasterio.features import geometry_mask
 
+from weatheasy import const
 from weatheasy.aquacrop_adapter import et0_fao56, extraterrestrial_radiation
 from weatheasy.error import CoordsError
 from weatheasy.query import Coords
@@ -24,7 +25,6 @@ if TYPE_CHECKING:
 
     from zarr.abc.store import Store
 
-MODEL_FIELDS = ('TMIN', 'TMAX', 'WIND', 'RH', 'DPT')
 METRICS = {
     'TMIN': ('TMIN_AVG',),
     'TMAX': ('TMAX_AVG',),
@@ -45,10 +45,8 @@ METRICS = {
 def paths(source: str, field: str) -> tuple[str, str | None]:
     prefix = '' if source == 'era5' else 'reanalysis/'
     raw = 'daily' if source == 'era5' else prefix + ('pgb' if field == 'RH' else 'flx')
-    if field in ('TMP', 'PRATE'):
-        return raw, prefix + 'correction'
-    if field in MODEL_FIELDS:
-        return raw, f'{prefix}agro_correction/{field}'
+    if field in const.CORRECTION_FIELDS.values():
+        return raw, const.correction_group(source, field)
     return raw, None
 
 

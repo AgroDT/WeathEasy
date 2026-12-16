@@ -10,7 +10,7 @@ wet threshold is calibrated so the wet-cell fraction matches the source climatol
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import joblib
 import numpy as np
@@ -66,31 +66,25 @@ class PrecipCorrector:
         self.dir = artifacts.child(source.model.name, 'precip')
         self.terrain = terrain
         self.clf: Any = None
-        self.climatology: Climatology | None = None
+        self.climatology: Climatology
         self.reg: Any = None
         self.fallback_clf: Any = None
         self.fallback_reg: Any = None
         self.threshold = 0.5
         self.fallback_threshold = 0.5
-        self.seasonal: dict[str, dict[int, NDArray[np.float32]]] | None = None
+        self.seasonal: dict[str, dict[int, NDArray[np.float32]]]
         self.log_dist_coast: NDArray[np.float32]
-        self.train_coords: NDArray[np.float32] | None = None
-        self.grid_lats: NDArray[np.float32] | None = None
-        self.grid_lons: NDArray[np.float32] | None = None
+        self.train_coords: NDArray[np.float32]
+        self.grid_lats: NDArray[np.float32]
+        self.grid_lons: NDArray[np.float32]
 
     def load_artifacts(self) -> PrecipCorrector:
         verify_manifest(self.dir, PRECIP_FILES)
         with self.dir.open('log_dist_coast.npy') as stream:
             self.log_dist_coast = np.load(stream, allow_pickle=False)
         self.climatology = Climatology.load(self.dir, self.source.model, self.source.precip_var)
-        with self.dir.open('clf.joblib') as stream:
-            self.clf = joblib.load(stream)
-        with self.dir.open('reg.joblib') as stream:
-            self.reg = joblib.load(stream)
-        with self.dir.open('fallback_clf.joblib') as stream:
-            self.fallback_clf = joblib.load(stream)
-        with self.dir.open('fallback_reg.joblib') as stream:
-            self.fallback_reg = joblib.load(stream)
+        with self.dir.open('model.joblib') as stream:
+            self.clf, self.reg, self.fallback_clf, self.fallback_reg = joblib.load(stream)
         with self.dir.open('train_coords.npy') as stream:
             self.train_coords = np.load(stream, allow_pickle=False)
         with self.dir.open('lats.npy') as stream:
@@ -109,19 +103,14 @@ class PrecipCorrector:
 
     @property
     def artifact_id(self) -> str:
-        if self.climatology is None:
-            msg = 'Precipitation artifacts not loaded'
-            raise RuntimeError(msg)
         return str(self.climatology.metadata['training_id'])
 
     def correct(self, root: zarr.Group, day: date) -> dict[str, NDArray[np.float32]]:
         climate = self.climatology
-        grid = (
-            (climate.lats, climate.lons)
-            if self.source.name == 'cfs2' and climate is not None
-            else None
-        )
+        grid = (climate.lats, climate.lons) if self.source.name == 'cfs2' else None
         data = self.source.read_day(root, self.source.precip_var, day, grid=grid)
+        if grid is None:
+            climate.require_grid(data[1], data[2])
         return self.correct_grid(day, *data)
 
     def correct_grid(
@@ -131,18 +120,6 @@ class PrecipCorrector:
         lats: NDArray[np.float32],
         lons: NDArray[np.float32],
     ) -> dict[str, NDArray[np.float32]]:
-        if (
-            self.clf is None
-            or self.climatology is None
-            or self.seasonal is None
-            or self.train_coords is None
-            or self.grid_lats is None
-            or self.grid_lons is None
-        ):
-            msg = 'Artifacts not loaded; call load_artifacts() first'
-            raise RuntimeError(msg)
-
-        self.climatology.require_grid(lats, lons)
         era5_day = np.maximum(raw * self.source.precip_to_mm, 0.0).astype(np.float32)
         valid = np.isfinite(era5_day)
         if not valid.any():
@@ -151,10 +128,7 @@ class PrecipCorrector:
         lat_grid, lon_grid = np.meshgrid(lats, lons, indexing='ij')
         flat_lats, flat_lons = lat_grid.ravel(), lon_grid.ravel()
 
-        if self.terrain is None:
-            msg = 'Prepared terrain has not been loaded'
-            raise RuntimeError(msg)
-        elev, slope_we, slope_sn = features.flat_dem(self.terrain)
+        elev, slope_we, slope_sn = features.flat_dem(cast('features.Dem', self.terrain))
         monthly_mean = self.climatology.mean[day.month - 1]
         wet_fraction = self.climatology.require_wet_fraction()[day.month - 1]
         anomaly = (era5_day - monthly_mean).astype(np.float32)

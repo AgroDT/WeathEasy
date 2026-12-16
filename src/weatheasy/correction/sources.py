@@ -38,6 +38,11 @@ class Source:
         """Source whose trained artifacts correct this one (itself unless borrowed)."""
         return self.model_source or self
 
+    def for_field(self, field: str) -> Source:
+        if self.name == 'cfs2' and field == 'RH':
+            return replace(self, group_path='reanalysis/pgb')
+        return self
+
     def path(self, root: zarr.Group) -> str:
         return '/'.join(filter(None, (root.path, self.group_path)))
 

@@ -53,13 +53,6 @@ def get_cfs2_data(  # noqa: C901
     except KeyError as err:
         raise CFS2Error from err
     boundary = date.fromisoformat(str(updated)) - const.CFS2_REANALYSIS_LAST_DATE_OFFSET
-    corrected_groups = {
-        'reanalysis': 'reanalysis/correction',
-        # A correction of an earlier forecast issue must not be served as current.
-        'forecast': const.CFS2_FORECAST_CORRECTION
-        if forecast_correction_current(store, str(updated))
-        else None,
-    }
     result = np.full((len(variables), (end - begin).days + 1), np.nan, np.float32)
     for kind, first, last in (
         ('reanalysis', begin, min(end, boundary - const.ONE_DAY)),
@@ -81,33 +74,33 @@ def get_cfs2_data(  # noqa: C901
             offset = (first - begin).days
             for index, variable in enumerate(selected):
                 result[variables.index(variable), offset : offset + values.shape[1]] = values[index]
-        corrected_group = corrected_groups[kind]
-        if corrected_group is not None:
-            corrected = [var for var in variables if var in ('TMP_corr', 'PRATE_corr')]
-            if corrected:
-                values = _read_point(
-                    store,
-                    corrected_group,
-                    first,
-                    last,
-                    coords,
-                    corrected,
-                )
-                offset = (first - begin).days
-                for index, variable in enumerate(corrected):
-                    result[variables.index(variable), offset : offset + values.shape[1]] = values[
-                        index
-                    ]
+        for variable in variables:
+            if variable not in const.CORRECTION_INFO:
+                continue
+            path = const.correction_group(
+                'cfs2', variable.removesuffix('_corr'), forecast=kind == 'forecast'
+            )
+            if kind == 'forecast' and (
+                not group_exists(store, path)
+                or group_attrs(store, path).get(const.CFS2_KEY_FORECAST_UPDATED) != str(updated)
+            ):
+                continue
+            values = _read_point(store, path, first, last, coords, [variable])
+            offset = (first - begin).days
+            result[variables.index(variable), offset : offset + values.shape[1]] = values[0]
     return daily_precipitation(result, variables, 'PRATE', 21600)
 
 
-def forecast_correction_current(store: Store, updated: str) -> bool:
-    """Whether the published forecast correction belongs to the ``updated`` issue."""
-    path = const.CFS2_FORECAST_CORRECTION
-    return (
-        group_exists(store, path)
-        and group_attrs(store, path).get(const.CFS2_KEY_FORECAST_UPDATED) == updated
-    )
+def era5_groups(variables: Sequence[str]) -> dict[str, list[str]]:
+    groups: dict[str, list[str]] = {}
+    for name in variables:
+        path = (
+            const.correction_group('era5', name.removesuffix('_corr'))
+            if name in const.CORRECTION_INFO
+            else 'daily'
+        )
+        groups.setdefault(path, []).append(name)
+    return groups
 
 
 def get_cmip6_data(
@@ -148,14 +141,11 @@ def get_era5_data(
     for value in (begin, end):
         if not first <= value <= last:
             raise ERA5DateRangeError(value, first, last)
-    raw = [var for var in variables if var not in ('TMP_corr', 'PRATE_corr')]
-    corrected = [var for var in variables if var in ('TMP_corr', 'PRATE_corr')]
     result = np.full((len(variables), (end - begin).days + 1), np.nan, np.float32)
-    for group, selected in (('daily', raw), ('correction', corrected)):
-        if selected:
-            values = _read_point(store, group, begin, end, coords, selected)
-            for index, variable in enumerate(selected):
-                result[variables.index(variable)] = values[index]
+    for group, selected in era5_groups(variables).items():
+        values = _read_point(store, group, begin, end, coords, selected)
+        for index, variable in enumerate(selected):
+            result[variables.index(variable)] = values[index]
     return daily_precipitation(result, variables, 'PRATE', 86400)
 
 

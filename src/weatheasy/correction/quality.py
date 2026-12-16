@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from . import features
+from .agro import TARGETS
 from .apply import open_regridded
 from .precip import WET_THRESHOLD, PrecipCorrector
 from .sources import SOURCES
@@ -148,7 +149,7 @@ def forecast_consistency(
         corrector = PrecipCorrector(forecast, artifacts, None).load_artifacts()
         scale = model.precip_to_mm
     climate = corrector.climatology
-    lats, lons = (climate.lats, climate.lons) if climate is not None else model.grid(root)
+    lats, lons = climate.lats, climate.lons
     corrector.terrain = features.load_dem(dem_store, grid=(lats, lons))
 
     def corrected_means(
@@ -255,6 +256,8 @@ def update_report(artifacts: FileStore, source: str, section: str, data: dict[st
         with directory.open(REPORT_JSON) as stream:
             report = json.load(stream)
     report['source'] = source
+    if section in ('temp', 'precip'):
+        report.pop(f'forecast_{section}', None)
     report[section] = data | {'created': datetime.now(UTC).isoformat(timespec='seconds')}
     with directory.write_atomic(REPORT_JSON) as stream:
         stream.write(json.dumps(_clean(report), indent=2, sort_keys=True).encode('utf-8'))
@@ -273,9 +276,9 @@ def write_markdown(artifacts: FileStore) -> None:
         '# Bias-correction quality',
         '',
         (
-            'Scores compare daily values with station observations held out by '
-            'station-grouped cross-validation: each station is scored by models trained '
-            'without it. "Raw" is the reanalysis value at the station cell, "corrected" '
+            'Temperature and precipitation use station-grouped cross-validation. '
+            'Seasonal models use a separate validation period. '
+            '"Raw" is the reanalysis value at the station cell, "corrected" '
             'is the value after correction. Bias = model - observation.'
         ),
         '',
@@ -293,6 +296,15 @@ def write_markdown(artifacts: FileStore) -> None:
                     unit,
                     precipitation=precipitation,
                 )
+        for section in report:
+            field = section.removesuffix('_candidate').upper()
+            if field in TARGETS:
+                lines += _skill_markdown(
+                    f'{title} reanalysis: {section}',
+                    report[section],
+                    TARGETS[field][1],
+                    precipitation=False,
+                )
         for section, heading, unit in (
             ('forecast_temp', 'temperature', 'degC'),
             ('forecast_precip', 'precipitation', 'mm/day'),
@@ -309,11 +321,15 @@ def _skill_markdown(title: str, data: dict, unit: str, *, precipitation: bool) -
     lines = [f'## {title}', '', f'Created {data["created"]}.', '']
     if 'skipped' in data:
         return [*lines, f'Not evaluated: {data["skipped"]}.', '']
+    if 'folds' in data:
+        validation = f'{data["folds"]}-fold cross-validation.'
+    else:
+        validation = (
+            f'Validation from {data["test"][0]} through {data["test"][1]}. '
+            f'Accepted: {data["accepted"]}.'
+        )
     lines += [
-        (
-            f'{data["station_days"]} station-days at {data["stations"]} stations, '
-            f'{data["folds"]}-fold cross-validation.'
-        ),
+        f'{data["station_days"]} station-days at {data["stations"]} stations. {validation}',
         '',
         '| Metric | Raw | Corrected | Change |',
         '| --- | ---: | ---: | ---: |',
@@ -322,8 +338,9 @@ def _skill_markdown(title: str, data: dict, unit: str, *, precipitation: bool) -
         (f'Bias, {unit}', 'bias', _abs_change),
         (f'MAE, {unit}', 'mae', _relative_change),
         (f'RMSE, {unit}', 'rmse', _relative_change),
-        ('Correlation', 'corr', _difference),
     ]
+    if 'corr' in data['raw']:
+        rows.append(('Correlation', 'corr', _difference))
     if precipitation:
         rows += [
             ('Wet-day fraction', 'wet_fraction', _difference),

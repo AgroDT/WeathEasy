@@ -19,7 +19,7 @@ from weatheasy.error import (
     ERA5DateRangeError,
     S3ImportError,
 )
-from weatheasy.query import check_date_range, daily_precipitation
+from weatheasy.query import check_date_range, daily_precipitation, era5_groups
 from weatheasy.storage import get_store
 from weatheasy.web.config import DEFAULT_STORAGE_OPERATION_TIMEOUT, DEFAULT_STORAGE_READ_TIMEOUT
 
@@ -270,18 +270,14 @@ class Era5Repository(WeatherRepository):
             if not first <= value <= last:
                 raise ERA5DateRangeError(value, first, last)
         regions = []
-        for path, selected in (
-            ('daily', [name for name in variables if name not in ('TMP_corr', 'PRATE_corr')]),
-            ('correction', [name for name in variables if name in ('TMP_corr', 'PRATE_corr')]),
-        ):
-            if selected:
-                group = daily if path == 'daily' else await reader.group(path)
-                selection = await reader.prepare(
-                    group, coords, selected, times=times if path == 'daily' else None
-                )
-                regions.append(
-                    ReadRegion(selection, [variables.index(name) for name in selected], begin, end)
-                )
+        for path, selected in era5_groups(variables).items():
+            group = daily if path == 'daily' else await reader.group(path)
+            selection = await reader.prepare(
+                group, coords, selected, times=times if path == 'daily' else None
+            )
+            regions.append(
+                ReadRegion(selection, [variables.index(name) for name in selected], begin, end)
+            )
         return ReadPlan(variables, regions)
 
 
@@ -343,19 +339,19 @@ class Cfs2Repository(WeatherRepository):
                 regions.append(
                     ReadRegion(selection, [variables.index(name) for name in selected], first, last)
                 )
-            selected = [name for name in variables if name in ('TMP_corr', 'PRATE_corr')]
-            if selected and (group := await self._correction(kind, str(updated))) is not None:
-                selection = await reader.prepare(group, coords, selected)
-                regions.append(
-                    ReadRegion(selection, [variables.index(name) for name in selected], first, last)
-                )
+            for name in (var for var in variables if var in const.CORRECTION_INFO):
+                group = await self._correction(kind, str(updated), name.removesuffix('_corr'))
+                if group is not None:
+                    selection = await reader.prepare(group, coords, [name])
+                    regions.append(ReadRegion(selection, [variables.index(name)], first, last))
         return ReadPlan(variables, regions, precipitation_factor=21600)
 
-    async def _correction(self, kind: str, updated: str) -> AsyncGroup | None:
+    async def _correction(self, kind: str, updated: str, field: str) -> AsyncGroup | None:
+        path = const.correction_group('cfs2', field, forecast=kind == 'forecast')
         if kind == 'reanalysis':
-            return await self._reader.group('reanalysis/correction')
+            return await self._reader.group(path)
         try:
-            group = await self._reader.group(const.CFS2_FORECAST_CORRECTION)
+            group = await self._reader.group(path)
         except FileNotFoundError:
             return None
         # A correction of an earlier forecast issue must not be served as current.
