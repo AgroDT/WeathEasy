@@ -179,9 +179,10 @@ Use `--work-dir` to choose this directory. Defaults are
 on Linux, `%LOCALAPPDATA%\weatheasy\downloads` (otherwise
 `~\AppData\Local\weatheasy\downloads`) on Windows, and
 `~/Library/Application Support/weatheasy/downloads` on macOS.
-CFS2 also stages its 128-day weather blocks in this working directory, including
-when the download cache is local. Each temporary block is removed after writing
-or on failure. Choose a directory on a disk with enough space for the uncompressed block.
+CFS2 uses this directory even with a local download cache. Allow space on disk
+for up to 128 uncompressed reanalysis days or both full forecast grids, plus
+the working copies of GRIB files. Temporary staging files are removed after
+writing or on failure.
 Before each run, the loader checks which files are still needed from the committed
 results and current request parameters. Only unneeded files older than
 `--work-max-age-days` (default: 7) are removed; needed files are retained regardless
@@ -258,6 +259,12 @@ A full example for CFSv2:
 ```sh
 weatheasy download cfs2 --store s3://weatheasy/cfs2.zarr --download-cache s3://weatheasy/downloads
 ```
+
+CFS2 downloads source files sequentially. One limiter spaces NOMADS requests
+at least a third of a second apart across both grids and forecast cycles.
+For batches with at least eight complete days, two worker processes decode
+local GRIB files and compute daily fields. The parent keeps at most four jobs
+in flight and stages results in calendar order. Smaller batches run inline.
 
 CFS2 also rechecks existing incomplete reanalysis days within the last 30 days,
 including on a repeated run after today's forecast has already been published.
@@ -416,11 +423,13 @@ backed up inside the group. Retry restores their committed contents (including
 absent all-NaN chunks) before discarding the uncommitted tail. Backups are retired
 only after publishing the completed append. Existing stores keep their chunk
 layout; this change does not repack stored data.
-Writes stage the transaction in temporary local binary files and copy one
-aligned destination chunk at a time. This requires temporary disk space for the
-transaction's uncompressed fields; it avoids holding the entire block in RAM.
-CFS2 stages at most 128 days at a time in `--work-dir`, maps one field at a time,
-and copies spatial tiles into Zarr before processing the next block. It appends
+Writes stage uncompressed fields in temporary local binary files. A single
+writer schedules up to 16 independent weather chunks at once, including for
+backup and recovery. On failure
+the writer stops scheduling chunks and waits for outstanding operations before
+releasing the mapped files. It publishes the new length only after all writes succeed.
+CFS2 reanalysis stages up to 128 days at a time in `--work-dir`, maps one field
+at a time and writes spatial tiles before processing the next block. It appends
 into the final partial time chunk as well, preserving its committed values with
 the same backup and retry mechanism as other weather writes. Missing CFS2
 reanalysis days remain on the calendar axis. If any of the four six-hourly
@@ -450,12 +459,14 @@ forecast = xr.open_zarr(
 )
 ```
 
-Updates replace the forecast in place. Before writing, the downloader clears
-the store root’s `updated` readiness attribute and deletes the existing `forecast`
-subtree. It restores `updated` only after both grids finish successfully.
-Reanalysis is retained; CMIP6 lives in a separate store.
+Updates stage both complete forecast grids on disk while the previous forecast
+remains available. A download or local preparation error leaves the previous
+forecast and its readiness marker intact. Once both grids are staged, the
+downloader clears the root `updated` attribute, deletes the existing `forecast`
+subtree and publishes each grid in one pass. It restores `updated` only after
+both grids finish successfully. Reanalysis is retained.
 
-**CFS2 data can be unavailable during replacement.** If preparation fails,
+**CFS2 data can be unavailable during replacement.** If publication fails,
 readiness remains unset until a subsequent download command completes successfully.
 There are no forecast generations or reader snapshots: requests and already-open
 xarray datasets are not protected against concurrent replacement. Coordinate

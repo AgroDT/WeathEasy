@@ -41,6 +41,28 @@ def read_grib(
     indexpath to reuse indexes across fields. Multiple valid times/levels require explicit
     selection/aggregation in a source loader, not silent squeezing here.
     """
+    dataset = _grib_field(
+        path,
+        units=units,
+        variable=variable,
+        name=name,
+        filter_by_keys=filter_by_keys,
+        indexpath=indexpath,
+    )
+    result = prepare_dataset(dataset, crs=crs)
+    result.attrs['source_grib'] = dataset.attrs['source_grib']
+    return result
+
+
+def _grib_field(
+    path: str | Path,
+    *,
+    units: str,
+    name: str | None,
+    filter_by_keys: dict | None,
+    indexpath: str,
+    variable: str | None = None,
+) -> xr.Dataset:
     # The optional decoder must never be imported by prepared-data readers.
     try:
         from cfgrib.xarray_plugin import CfGribBackend  # noqa: PLC0415
@@ -71,7 +93,7 @@ def read_grib(
         }
         field = field.reset_coords(drop=True).expand_dims(time=[raw.valid_time.to_numpy()]).load()
         field.attrs = {'units': units}
-        result = prepare_dataset(field.to_dataset(name=name or variable), crs=crs)
+        result = field.to_dataset(name=name or variable)
         result.attrs['source_grib'] = {name or variable: source_grib}
         return result
 
@@ -185,11 +207,10 @@ def _read_cfs2(
             }
             if step:
                 filters['stepType'] = 'instant' if product == 'forecast' and step == 'avg' else step
-        field = read_grib(
+        field = _grib_field(
             path,
             name=name,
             filter_by_keys=filters,
-            crs=const.CFS2_CRS,
             units=const.CFS2_SOURCE_UNITS[name],
             indexpath=indexpath,
         )
@@ -214,6 +235,7 @@ def _read_cfs2(
             )
         field[name] = values
         fields.append(field)
-    result = merge_fields(*fields)
+    # Check exact alignment first, then normalize axes and construct the CRS once per file.
+    result = prepare_dataset(merge_fields(*fields), crs=const.CFS2_CRS)
     result.attrs['source_grib'] = source_grib
     return result

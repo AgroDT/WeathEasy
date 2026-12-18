@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import builtins
+import errno
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -906,3 +908,110 @@ def test_append_writes_all_days_across_partial_time_chunk_boundary():
         np.testing.assert_array_equal(result.TMP[0], field().TMP[0])
         np.testing.assert_array_equal(result.TMP[:, 0, 0], np.r_[field().TMP[0, 0, 0], values])
         np.testing.assert_array_equal(result.time[1:], dates.astype('datetime64[ns]'))
+
+
+@pytest.mark.parametrize('backup', [True, False], ids=['backup', 'write'])
+def test_parallel_append_drains_inflight_io_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tiled_field: xr.Dataset, *, backup: bool
+):
+    from weatheasy import storage
+
+    store = MemoryStore()
+    history = tiled_field.isel(time=slice(0, 1))
+    addition = tiled_field.isel(time=slice(1, None))
+    write_blocks(store, 'daily', [history], work_dir=tmp_path)
+    original_set = store.set
+    prefix = 'daily/.append-backup/' if backup else 'daily/TMP/c/'
+    started = []
+    finished = []
+    both_started = asyncio.Event()
+
+    async def interrupt(key, value):  # noqa: ANN001
+        if key.startswith(prefix):
+            started.append(key)
+            if len(started) == 2:
+                both_started.set()
+                msg = 'interrupted parallel operation'
+                raise OSError(msg)
+            await asyncio.wait_for(both_started.wait(), timeout=5)
+            await asyncio.sleep(0)
+            finished.append(key)
+        await original_set(key, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, '_CHUNK_CONCURRENCY', 2)
+        patch.setattr(store, 'set', interrupt)
+        with pytest.raises(OSError, match='interrupted parallel operation'):
+            write_blocks(store, 'daily', [addition], work_dir=tmp_path)
+    assert len(started) == 2
+    assert finished == started[:1]
+    attrs = storage.group_attrs(store, 'daily')
+    assert attrs['committed_length'] == 1
+    if backup:
+        assert 'append_backup' not in attrs
+        assert attrs['write_state'] == 'complete'
+    else:
+        assert attrs['append_backup']
+        assert attrs['write_state'] == 'writing'
+    recover_group(store, 'daily')
+    with open_dataset(store, 'daily') as saved:
+        xr.testing.assert_equal(saved, history)
+    write_blocks(store, 'daily', [addition], work_dir=tmp_path)
+    with open_dataset(store, 'daily') as saved:
+        xr.testing.assert_equal(saved, tiled_field)
+
+
+def test_s3_backup_and_restore_use_server_copy_with_store_prefix(monkeypatch: pytest.MonkeyPatch):
+    from weatheasy import storage
+
+    s3fs = pytest.importorskip('s3fs')
+    fs = s3fs.S3FileSystem(asynchronous=True, skip_instance_cache=True)
+    store = get_store('s3://weather/nested/daily.zarr/', filesystem=fs)
+    key = 'daily/TMP/c/0/1/2'
+    prefix = 'daily/.append-backup'
+    source = f'nested/daily.zarr/{key}'
+    saved = f'nested/daily.zarr/{prefix}/{key}'
+    objects = {source: b'committed'}
+
+    async def copy(operation: str, *_args, **kwargs):
+        assert operation == 'copy_object'
+        assert kwargs['Bucket'] == kwargs['CopySource']['Bucket'] == 'weather'
+        objects[kwargs['Key']] = objects[kwargs['CopySource']['Key']]
+
+    monkeypatch.setattr(fs, '_call_s3', copy)
+    storage._copy_backup(store, prefix, [key])
+    assert objects[saved] == b'committed'
+    objects[source] = b'damaged'
+    storage._copy_backup(store, prefix, [key], restore=True)
+    assert objects[source] == b'committed'
+
+
+def test_s3_backup_falls_back_only_for_unsupported_copy(monkeypatch: pytest.MonkeyPatch):
+    from weatheasy import storage
+
+    s3fs = pytest.importorskip('s3fs')
+    fs = s3fs.S3FileSystem(asynchronous=True, skip_instance_cache=True)
+    store = get_store('s3://weather/data', filesystem=fs)
+    key = 'daily/time/c/0'
+    prefix = 'daily/.append-backup'
+    objects = {f'weather/data/{key}': b'committed'}
+    error = errno.EACCES
+
+    async def copy(*_args):
+        raise OSError(error, 'copy failed')
+
+    async def read(path: str):
+        return objects[path]
+
+    async def write(path: str, value: bytes):
+        objects[path] = value
+
+    monkeypatch.setattr(fs, '_copy_basic', copy)
+    monkeypatch.setattr(fs, '_cat_file', read)
+    monkeypatch.setattr(fs, '_pipe_file', write)
+    with pytest.raises(PermissionError):
+        storage._copy_backup(store, prefix, [key])
+    assert len(objects) == 1
+    error = errno.ENOSYS
+    storage._copy_backup(store, prefix, [key])
+    assert objects[f'weather/data/{prefix}/{key}'] == b'committed'

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import logging
+import multiprocessing
 import sys
 import time
-from contextlib import ExitStack
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack, closing
 from datetime import date
 from io import BytesIO
-from itertools import product
+from itertools import islice, product
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
@@ -27,14 +31,16 @@ from weatheasy.storage import (
     remove_group_attr,
     replace_blocks,
     set_group_attrs,
+    stage_block,
     write_batches,
     write_blocks,
+    write_staged,
 )
 from weatheasy.util import utc_now
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Generator, Iterable
     from typing import BinaryIO, Literal
 
     from httpx2 import Response
@@ -125,10 +131,15 @@ def download_cfs2_data(
             _LOG.info('No forecast update required')
             return
         forecast = forecast_cache.child(today.isoformat())
-        _download_cfs2_forecast(forecast_begin, yesterday, session, forecast)
-        _download_cfs2_forecast(yesterday, forecast_end, session, forecast)
+        started = time.monotonic()
+        download = _Cfs2ForecastDownloader(session, forecast)
+        download(forecast_begin, yesterday)
+        download(yesterday, forecast_end)
+        _LOG.info('CFS2 forecast download and cache took %.2f s', time.monotonic() - started)
         _merge_cfs2_forecast(store, forecast_begin, forecast_end, forecast.root, work_dir=work_dir)
+        started = time.monotonic()
         set_group_attrs(store, '', updated=today.isoformat())
+        _LOG.info('Published CFS2 readiness in %.2f s', time.monotonic() - started)
         forecast.release(forecast.root.glob('*.grb2'))
 
 
@@ -187,6 +198,8 @@ _MODULE_NAME = 'weatheasy.download'
 _LAST = 'last'
 _LOG = logging.getLogger(_MODULE_NAME)
 _CFS2_DOWNLOADED_FILENAME_TEMPLATE = '{}{}{}.grb2'
+_CFS2_WORKERS = 2
+_CFS2_POOL_MIN_DAYS = 8
 
 
 def _session(proxy: str | None = None) -> Client:
@@ -220,6 +233,7 @@ def _download_cfs2_reanalysis(
     while date_ < end:
         block_end = min(date_ + 128 * const.ONE_DAY, end)
         paths_by_day = []
+        started = time.monotonic()
         while date_ < block_end:
             paths = prefetched.pop(date_) if date_ in prefetched else download(date_) or []
             paths_by_day.append((date_, paths))
@@ -231,6 +245,7 @@ def _download_cfs2_reanalysis(
                     len(const.CFS2_HHS),
                 )
             date_ += const.ONE_DAY
+        _LOG.info('CFS2 reanalysis download and cache took %.2f s', time.monotonic() - started)
         for kind, path in groups.items():
             last = previous[kind]
             _cfs2_incomplete_days(
@@ -247,16 +262,9 @@ def _download_cfs2_reanalysis(
                 path,
                 len(paths_by_day),
             )
-            write_blocks(
-                store,
-                path,
-                (
-                    _daily_cfs2(paths, kind, day, templates[kind])
-                    for day, paths in paths_by_day
-                    if last is None or day > last
-                ),
-                work_dir=work_dir,
-            )
+            pending = [(day, paths) for day, paths in paths_by_day if last is None or day > last]
+            with closing(_cfs2_days(pending, kind, templates[kind])) as days:
+                write_blocks(store, path, days, work_dir=work_dir)
             previous[kind] = last_date(store, path)
             _cfs2_incomplete_days(
                 store,
@@ -324,12 +332,9 @@ def _repair_cfs2_reanalysis(
         ready = [day for day in days if day in available]
         if not ready:
             continue
-        replace_blocks(
-            store,
-            f'reanalysis/{kind}',
-            (_daily_cfs2(available[day], kind, day) for day in ready),
-            work_dir=work_dir,
-        )
+        pending = [(day, available[day]) for day in ready]
+        with closing(_cfs2_days(pending, kind)) as results:
+            replace_blocks(store, f'reanalysis/{kind}', results, work_dir=work_dir)
         _cfs2_incomplete_days(store, f'reanalysis/{kind}', remove=ready)
         _LOG.info('CFS2 %s: repaired %s previously incomplete days', kind, len(ready))
     for paths in available.values():
@@ -372,6 +377,61 @@ def _reanalysis_templates(
     return templates, prefetched
 
 
+def _cfs2_days(
+    days: list[tuple[date, list[Path]]],
+    kind: str,
+    template: xr.Dataset | None = None,
+    *,
+    product: Literal['reanalysis', 'forecast'] = 'reanalysis',
+) -> Generator[xr.Dataset]:
+    """Run only local GRIB reductions in children. Keep cache and network I/O in the caller."""
+    complete = sum(len(paths) == len(const.CFS2_HHS) for _, paths in days)
+    if complete < _CFS2_POOL_MIN_DAYS or _CFS2_WORKERS == 1:
+        for day, paths in days:
+            yield _daily_cfs2(paths, kind, day, template, product=product)
+        return
+
+    # Spawn without inheriting the writer's Zarr event loop or network clients.
+    _LOG.info('Processing %s/%s with %d processes', product, kind, _CFS2_WORKERS)
+    with ProcessPoolExecutor(
+        max_workers=_CFS2_WORKERS, mp_context=multiprocessing.get_context('spawn')
+    ) as pool:
+
+        def jobs():
+            for day, paths in days:
+                # A potentially large template stays in the parent for missing days.
+                future = (
+                    pool.submit(_reduce_cfs2, paths, kind, day, product=product)
+                    if len(paths) == len(const.CFS2_HHS)
+                    else None
+                )
+                yield day, paths, future
+
+        submissions = jobs()
+        pending = deque(islice(submissions, 2 * _CFS2_WORKERS))
+        while pending:
+            day, paths, future = pending.popleft()
+            if future is None:
+                yield _daily_cfs2(paths, kind, day, template, product=product)
+            else:
+                result, decode, aggregate = future.result()
+                _log_cfs2_day(kind, day, decode, aggregate)
+                yield result
+            if (job := next(submissions, None)) is not None:
+                pending.append(job)
+
+
+def _log_cfs2_day(kind: str, day: date, decode: float, aggregate: float) -> None:
+    _LOG.info(
+        'Processed CFS2 %s %s in %.2f s (decode %.2f s, aggregate %.2f s)',
+        kind,
+        day,
+        decode + aggregate,
+        decode,
+        aggregate,
+    )
+
+
 def _daily_cfs2(
     paths: list[Path],
     kind: str,
@@ -380,9 +440,23 @@ def _daily_cfs2(
     *,
     product: Literal['reanalysis', 'forecast'] = 'reanalysis',
 ):
+    result, decode, aggregate = _reduce_cfs2(paths, kind, date_, template, product=product)
+    _log_cfs2_day(kind, date_, decode, aggregate)
+    return result
+
+
+def _reduce_cfs2(
+    paths: list[Path],
+    kind: str,
+    date_: date,
+    template: xr.Dataset | None = None,
+    *,
+    product: Literal['reanalysis', 'forecast'],
+) -> tuple[xr.Dataset, float, float]:
     started = time.perf_counter()
     _LOG.info('Processing CFS2 %s %s: %s GRIB files', kind, date_, len(paths))
     fields = [read_cfs2(path, kind=kind, product=product) for path in paths]
+    decoded = time.perf_counter()
     bands = const.CFS2_FLX_BANDS if kind == 'flx' else const.CFS2_PGB_BANDS
     if len(paths) < len(const.CFS2_HHS):
         if fields:
@@ -418,60 +492,45 @@ def _daily_cfs2(
     }
     if source_grib:
         result.attrs['source_grib'] = source_grib
-    _LOG.info('Processed CFS2 %s %s in %.2f s', kind, date_, time.perf_counter() - started)
-    return result
-
-
-def _download_cfs2_forecast(
-    begin: date,
-    end: date,
-    session: Client,
-    download_dir: DownloadCache,
-):
-    download = _Cfs2ForecastDownloader(session, download_dir, begin, end)
-    download('flx', f'flxf{{}}{{}}.01.{begin:%Y%m%d}00.grb2', const.CFS2_FLX_PARAMS)
-    download('pgb', f'pgbf{{}}{{}}.01.{begin:%Y%m%d}00.grb2', const.CFS2_PGB_PARAMS)
+    return result, decoded - started, time.perf_counter() - decoded
 
 
 def _merge_cfs2_forecast(
     store: Store, begin: date, end: date, download_dir: Path, *, work_dir: Path
 ):
-    # In-place replacement deliberately makes forecast data unavailable. Clear
-    # readiness before deleting any chunks, then publish only after both grids.
-    remove_group_attr(store, '', const.CFS2_KEY_UPDATED)
-    delete_group(store, const.CFS2_FORECAST_DIR)
-    for kind in ('flx', 'pgb'):
-        group = f'{const.CFS2_FORECAST_DIR}/{kind}'
-        set_group_attrs(store, group)
-        template = None
-        paths_by_day = []
-        date_ = begin
-        while date_ < end:
-            paths = [
-                download_dir
-                / _CFS2_DOWNLOADED_FILENAME_TEMPLATE.format(kind, date_.strftime('%Y%m%d'), hour)
-                for hour in const.CFS2_HHS
-            ]
-            paths = [path for path in paths if path.is_file()]
-            paths_by_day.append((date_, paths))
-            if template is None and paths:
-                template = read_cfs2(paths[0], kind=kind, product='forecast')
-            date_ += const.ONE_DAY
-        if template is None:
-            msg = f'No forecast files for {kind}; forecast remains unavailable'
-            raise ValueError(msg)
-        _LOG.info('Processing %s: %s days; writing in 128-day blocks', group, len(paths_by_day))
-        write_blocks(
-            store,
-            group,
-            (
-                _daily_cfs2(paths, kind, date_, template, product='forecast')
-                for date_, paths in paths_by_day
-            ),
-            work_dir=work_dir,
-            time_chunk=64,
-        )
-        _LOG.info('Saved %s: %s days', group, len(paths_by_day))
+    # Stage both grids before withdrawing the previous forecast. A failed
+    # reduction or a full work volume leaves the published forecast intact.
+    work_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='weatheasy-forecast-', dir=work_dir) as temporary:
+        blocks = {}
+        for kind in ('flx', 'pgb'):
+            group = f'{const.CFS2_FORECAST_DIR}/{kind}'
+            directory = Path(temporary) / kind
+            directory.mkdir()
+            paths_by_day = []
+            day = begin
+            while day < end:
+                paths = [download_dir / f'{kind}{day:%Y%m%d}{hour}.grb2' for hour in const.CFS2_HHS]
+                paths_by_day.append((day, [path for path in paths if path.is_file()]))
+                day += const.ONE_DAY
+            sample = next((paths[0] for _, paths in paths_by_day if paths), None)
+            if sample is None:
+                msg = f'No forecast files for {kind}'
+                raise ValueError(msg)
+            template = None
+            if any(len(paths) < len(const.CFS2_HHS) for _, paths in paths_by_day):
+                template = read_cfs2(sample, kind=kind, product='forecast')
+            started = time.monotonic()
+            with closing(_cfs2_days(paths_by_day, kind, template, product='forecast')) as days:
+                blocks[group] = stage_block(group, days, directory)
+            _LOG.info('Prepared %s in %.2f s', group, time.monotonic() - started)
+
+        started = time.monotonic()
+        remove_group_attr(store, '', const.CFS2_KEY_UPDATED)
+        delete_group(store, const.CFS2_FORECAST_DIR)
+        _LOG.info('Removed previous CFS2 forecast in %.2f s', time.monotonic() - started)
+        for group, block in blocks.items():
+            write_staged(store, group, *block, time_chunk=64)
 
 
 def _complete_grib2(stream: BinaryIO) -> bool:
@@ -558,21 +617,21 @@ class _Cfs2ForecastDownloader:
     _base_url: ClassVar = 'https://nomads.ncep.noaa.gov/cgi-bin/'
     _min_interval: ClassVar = 1.0 / 3.0
 
-    def __init__(
-        self, session: Client, download_dir: DownloadCache, begin: date, end: date
-    ) -> None:
+    def __init__(self, session: Client, download_dir: DownloadCache) -> None:
         self._session = session
         self._download_dir = download_dir
-        self._begin = begin
-        self._end = end
-        self._dir = f'/cfs.{begin:%Y%m%d}/00/6hrly_grib_01'
-        self._last_call = 0.0
+        self._last_call = -self._min_interval
 
-    def __call__(self, kind: str, filename_tmpl: str, params: dict) -> None:
+    def __call__(self, begin: date, end: date) -> None:
+        # Keep a single rate limiter across both grids and forecast cycles.
+        self._download(begin, end, 'flx', const.CFS2_FLX_PARAMS)
+        self._download(begin, end, 'pgb', const.CFS2_PGB_PARAMS)
+
+    def _download(self, begin: date, end: date, kind: str, params: dict) -> None:
         url = self._base_url + f'filter_cfs_{kind}.pl'
-        params = {**params, 'dir': self._dir}
-        for date_str, hhs in product(_cfs2_forecast_dates(self._begin, self._end), const.CFS2_HHS):
-            file = filename_tmpl.format(date_str, hhs)
+        params = {**params, 'dir': f'/cfs.{begin:%Y%m%d}/00/6hrly_grib_01'}
+        for date_str, hhs in product(_cfs2_forecast_dates(begin, end), const.CFS2_HHS):
+            file = f'{kind}f{date_str}{hhs}.01.{begin:%Y%m%d}00.grb2'
             path = self._download_dir.file(
                 _CFS2_DOWNLOADED_FILENAME_TEMPLATE.format(kind, date_str, hhs)
             )
@@ -580,11 +639,11 @@ class _Cfs2ForecastDownloader:
                 self._download_dir.publish([path])
                 _LOG.info('Skipping already downloaded %s', path)
                 continue
-            elapsed = time.time() - self._last_call
+            elapsed = time.monotonic() - self._last_call
             delta = self._min_interval - elapsed
             if delta > 0:
                 time.sleep(delta)
-            self._last_call = time.time()
+            self._last_call = time.monotonic()
             _LOG.info('Downloading %s', file)
             params['file'] = file
             response = self._session.get(url, params=params, timeout=180)

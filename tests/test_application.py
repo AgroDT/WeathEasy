@@ -1,16 +1,15 @@
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pytest
 import xarray as xr
 import zarr
-from httpx2 import Client
 from zarr.abc.store import Store
 
 from weatheasy import const, download
 from weatheasy.query import Coords, get_cfs2_data, get_cmip6_data
-from weatheasy.raw_cache import DownloadCache
 from weatheasy.storage import get_store, open_dataset
 from weatheasy.util import get_storage
 
@@ -118,12 +117,8 @@ def write_grib(path: Path, when: datetime, values: list[tuple[int, ...]]):
             ec.codes_release(h)
 
 
-def forecast(
-    begin: date,
-    end: date,
-    _session: Client,
-    download_dir: DownloadCache,
-):
+def forecast(self: download._Cfs2ForecastDownloader, begin: date, end: date):
+    download_dir = self._download_dir
     day = begin
     while day < end:
         for kind in ('flx', 'pgb'):
@@ -173,7 +168,7 @@ def test_cfs2_public_download_extrema_missing_and_resume(
         reanalysis,
     )
 
-    monkeypatch.setattr(download, '_download_cfs2_forecast', forecast)
+    monkeypatch.setattr(download._Cfs2ForecastDownloader, '__call__', forecast)
     root = get_storage(str(tmp_path / 'data'))
     download.download_cfs2_data(get_store(tmp_path / 'data'), work_dir=tmp_path / 'work')
     download.download_cfs2_data(root.store, work_dir=tmp_path / 'work')
@@ -238,26 +233,43 @@ def check_forecast_replacement(
     for kind in ('flx', 'pgb'):
         with open_dataset(root.store, f'reanalysis/{kind}') as dataset:
             previous_reanalysis[kind] = dataset.load()
-    original_write = download.write_blocks
+    original_write = download.write_staged
     monkeypatch.setattr(download, 'utc_now', lambda: datetime(2026, 9, 23, tzinfo=UTC))
     monkeypatch.setattr(download._Cfs2ReanalysisDownloader, '__call__', lambda _self, _day: [])
+
+    original_read = download.read_cfs2
+
+    def fail_decode(path: Path, *, kind: str, product: Literal['reanalysis', 'forecast']):
+        if kind == 'pgb' and product == 'forecast':
+            msg = 'invalid PGB input'
+            raise ValueError(msg)
+        return original_read(path, kind=kind, product=product)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(download, 'read_cfs2', fail_decode)
+        with pytest.raises(ValueError, match='invalid PGB input'):
+            download.download_cfs2_data(root.store, work_dir=work_dir)
+        assert root[''].attrs['updated'] == '2026-09-22'
+        assert root['forecast'].attrs['old_forecast']
+        with open_dataset(root.store, 'forecast/pgb') as previous:
+            np.testing.assert_allclose(previous.RH, 60)
+        assert not list(work_dir.glob('weatheasy-forecast-*'))
 
     def fail_second_grid(
         store: Store,
         group: str,
-        datasets,  # noqa: ANN001
+        *args,
         **kwargs,
     ):
-        if group.startswith('forecast/'):
-            assert const.CFS2_KEY_UPDATED not in root[''].attrs
-            assert 'old_forecast' not in root['forecast'].attrs
+        assert const.CFS2_KEY_UPDATED not in root[''].attrs
+        assert 'forecast' not in root or 'old_forecast' not in root['forecast'].attrs
         if group == 'forecast/pgb':
             msg = 'simulated interrupted second-grid write'
             raise OSError(msg)
-        return original_write(store, group, datasets, **kwargs)
+        return original_write(store, group, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(download, 'write_blocks', fail_second_grid)
+        patch.setattr(download, 'write_staged', fail_second_grid)
         with pytest.raises(OSError, match='second-grid'):
             download.download_cfs2_data(root.store, work_dir=work_dir)
         assert const.CFS2_KEY_UPDATED not in root[''].attrs
@@ -376,3 +388,27 @@ def test_daily_cfs2_requires_all_files_for_every_field(
         np.testing.assert_allclose(
             daily[name], expected if file_count == 4 else np.nan, rtol=0, atol=1e-4
         )
+
+
+def test_cfs2_parallel_days_preserve_order_missing_days_and_daily_means(tmp_path: Path):
+    days = []
+    for index in range(9):
+        day = date(2026, 9, 1) + index * const.ONE_DAY
+        paths = []
+        if index != 3:
+            for hour in (0, 6, 12, 18):
+                path = tmp_path / f'pgb{day:%Y%m%d}{hour:02d}.grb2'
+                write_grib(
+                    path,
+                    datetime(2026, 9, index + 1, hour, tzinfo=UTC),
+                    [(1, 1, 40 + index + hour)],
+                )
+                paths.append(path)
+        days.append((day, paths))
+    template = download.read_cfs2(days[0][1][0], kind='pgb', product='forecast')
+    results = list(download._cfs2_days(days, 'pgb', template, product='forecast'))
+    assert len(results) == 9
+    for index, result in enumerate(results):
+        np.testing.assert_array_equal(result.time, [np.datetime64('2026-09-01') + index])
+        np.testing.assert_array_equal(result.RH, np.nan if index == 3 else 49 + index)
+        assert result.RH.attrs['cell_methods'] == 'time: mean'
