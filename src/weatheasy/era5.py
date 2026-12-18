@@ -247,7 +247,9 @@ def _prepare_months(
             for index, day in enumerate(_daily_batches(main, boundary, first, last, inputs.bbox)):
                 if index == 0:
                     stage.check_compatible(day)
+                staging = time.monotonic()
                 stage.append(day)
+                LOGGER.info('Checkpointed ERA5-Land day in %.2f s', time.monotonic() - staging)
                 if stage.written == capacity:
                     publish_stage(stage, store)
                     capacity = 128
@@ -339,7 +341,9 @@ class _MonthlyInputs:
         self.cache.release(self.cache.root / part.filename for part in parts)
 
     def _read(self, part: Part) -> xr.Dataset:
+        started = time.monotonic()
         path = self.cache.file(part.filename)
+        LOGGER.info('Located %s in cache in %.2f s', path.name, time.monotonic() - started)
         if self.final and not is_final_grib(path):
             path.unlink()
             self.jobs.release([part.key])
@@ -348,7 +352,10 @@ class _MonthlyInputs:
         started = time.monotonic()
         self.cache.publish([path])
         LOGGER.info('Cached %s in %.1f s', path.name, time.monotonic() - started)
-        return read_grib(path, part.required)
+        started = time.monotonic()
+        dataset = read_grib(path, part.required)
+        LOGGER.info('Opened %s in %.2f s', path.name, time.monotonic() - started)
+        return dataset
 
 
 def _daily_batches(main: xr.Dataset, boundary: xr.Dataset, first: date, last: date, bbox: tuple):
@@ -357,7 +364,9 @@ def _daily_batches(main: xr.Dataset, boundary: xr.Dataset, first: date, last: da
     for offset in range(days):
         day = first + offset * const.ONE_DAY
         LOGGER.info('Reducing and staging ERA5-Land %s (%s/%s)', day, offset + 1, days)
+        started = time.monotonic()
         ds = process_day(main, boundary, day)
+        LOGGER.info('Reduced ERA5-Land %s in %.2f s', day, time.monotonic() - started)
         ds.attrs['request_bbox'] = list(bbox)
         yield ds
         del ds

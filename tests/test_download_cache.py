@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
@@ -379,15 +380,13 @@ def test_cfs2_downloaders_reuse_remote_files_without_http(
                 assert all(path.read_bytes() == grib_content for path in paths)
                 assert len(remote.child('reanalysis').glob('**/*.grib2')) == 4
             with download_cache(remote, 'forecast') as cache:
-                downloader = download._Cfs2ForecastDownloader(
-                    session, cache, date(2000, 1, 1), date(2000, 1, 2)
-                )
-                downloader('flx', 'file{}{}', {})
+                downloader = download._Cfs2ForecastDownloader(session, cache)
+                downloader(date(2000, 1, 1), date(2000, 1, 2))
                 paths = list(cache.root.glob('*.grb2'))
-                assert len(paths) == 4
+                assert len(paths) == 8
                 assert all(path.read_bytes() == grib_content for path in paths)
-                assert len(remote.child('forecast').glob('*.grb2')) == 4
-            assert len(calls) == 8
+                assert len(remote.child('forecast').glob('*.grb2')) == 8
+            assert len(calls) == 12
             assert fs.reads == []
 
 
@@ -870,3 +869,37 @@ def test_explicit_work_dir_bypasses_platform_default(
         cache.write(path, b'GRIB')
         assert path.is_relative_to(explicit)
         assert path.read_bytes() == b'GRIB'
+
+
+def test_cfs2_nomads_serial_requests_share_rate_limit_across_grids_and_cycles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    now = 0.0
+    calls = []
+    owner = threading.get_ident()
+
+    def advance(delay: float):
+        nonlocal now
+        now += delay
+
+    def respond(request: Request):
+        assert threading.get_ident() == owner
+        calls.append((now, request.url.params['file']))
+        return Response(200, content=b'GRIB')
+
+    monkeypatch.setattr(download, 'time', SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    monkeypatch.setattr(download, 'utc_now', lambda: datetime(2026, 12, 18, tzinfo=UTC))
+    monkeypatch.setattr(const, 'CFS2_REANALYSIS_LAST_DATE_OFFSET', 2 * const.ONE_DAY)
+    monkeypatch.setattr(const, 'CFS2_REANALYSIS_FIRST_DATE', date(2026, 12, 16))
+    monkeypatch.setattr(const, 'CFS2_FORECAST_DAYS', const.ONE_DAY)
+    monkeypatch.setattr(download, '_session', lambda _: Client(transport=MockTransport(respond)))
+    monkeypatch.setattr(download, '_merge_cfs2_forecast', lambda *_args, **_kwargs: None)
+    download.download_cfs2_data(get_store(tmp_path / 'prepared'), tmp_path / 'cache')
+
+    assert [file for _, file in calls] == [
+        f'{kind}f202612{day}{hour}.01.202612{day}00.grb2'
+        for day in ('16', '17')
+        for kind in ('flx', 'pgb')
+        for hour in ('00', '06', '12', '18')
+    ]
+    assert [start for start, _ in calls] == pytest.approx([index / 3 for index in range(16)])

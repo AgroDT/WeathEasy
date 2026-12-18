@@ -18,9 +18,12 @@ writers, overwriting committed dates and old Zarr layouts are not supported.
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import hashlib
 import json
 import logging
+import time
 from datetime import date
 from itertools import chain, islice, product
 from pathlib import Path
@@ -40,9 +43,10 @@ from weatheasy.error import S3ImportError
 
 
 if TYPE_CHECKING:
-    from collections.abc import Hashable, Iterable
+    from collections.abc import Awaitable, Callable, Hashable, Iterable, Iterator
     from mmap import mmap
     from os import PathLike
+    from typing import Literal
 
     from fsspec.asyn import AsyncFileSystem
     from rasterio import CRS
@@ -52,6 +56,8 @@ if TYPE_CHECKING:
 SCHEMA = 'weatheasy-coordinate-v1'
 DIMS = ('time', 'latitude', 'longitude')
 TIME_COORDINATE_CHUNK = 1024
+_CHUNK_CONCURRENCY = 16
+_LOG = logging.getLogger(__name__)
 
 
 class StorageError(ValueError):
@@ -74,7 +80,9 @@ def get_store(uri: str | PathLike[str], *, filesystem: AsyncFileSystem | None = 
                 import s3fs  # noqa: PLC0415
             except ImportError as exc:
                 raise S3ImportError from exc
-            filesystem = s3fs.S3FileSystem(asynchronous=True)
+            filesystem = s3fs.S3FileSystem(
+                asynchronous=True, config_kwargs={'max_pool_connections': _CHUNK_CONCURRENCY}
+            )
         return FsspecStore(filesystem, path=location[5:])
     if filesystem is not None:
         msg = 'An S3 filesystem can only be used with an s3:// URI'
@@ -288,6 +296,73 @@ async def _keys(store: Store, prefix: str) -> list[str]:
     return [key async for key in store.list_prefix(prefix)]
 
 
+async def _run_chunks[T](items: Iterable[T], operation: Callable[[T], Awaitable[None]]) -> int:
+    """Stop taking work on failure, but drain in-flight I/O before releasing any mappings."""
+    pending = iter(items)
+    failure = None
+    completed = 0
+
+    async def worker() -> None:
+        nonlocal failure, completed
+        try:
+            for item in pending:
+                if failure is not None:
+                    return
+                await operation(item)
+                completed += 1
+        except (Exception, asyncio.CancelledError) as exc:
+            if failure is None:
+                failure = exc
+
+    await asyncio.gather(*(worker() for _ in range(_CHUNK_CONCURRENCY)))
+    if failure is not None:
+        raise failure
+    return completed
+
+
+def _log_rate(action: str, path: str, count: int, started: float) -> None:
+    elapsed = time.monotonic() - started
+    _LOG.info(
+        '%s %s: %d chunks in %.2f s (%.1f chunks/s)',
+        action,
+        path,
+        count,
+        elapsed,
+        count / elapsed if elapsed else 0,
+    )
+
+
+def _copy_backup(store: Store, prefix: str, keys: list[str], *, restore: bool = False) -> None:
+    started = time.monotonic()
+    # s3fs._cp_file does an extra HEAD to decide whether to use multipart copy.
+    # Weather and coordinate chunks are small enough for a single CopyObject.
+    server_copy = getattr(store.fs, '_copy_basic', None) if isinstance(store, FsspecStore) else None
+    root = store.path.rstrip('/') if isinstance(store, FsspecStore) else ''
+
+    async def copy(key: str) -> None:
+        nonlocal server_copy
+        source, destination = key, f'{prefix}/{key}'
+        if restore:
+            source, destination = destination, source
+        if server_copy is not None:
+            try:
+                await server_copy(f'{root}/{source}', f'{root}/{destination}')
+            except (NotImplementedError, OSError) as exc:
+                if isinstance(exc, OSError) and exc.errno not in (errno.ENOSYS, errno.ENOTSUP):
+                    raise
+                server_copy = None
+            else:
+                return
+        value = await store.get(source, default_buffer_prototype())
+        if value is None:
+            msg = f'Missing chunk during backup or recovery: {source}'
+            raise StorageError(msg)
+        await store.set(destination, value)
+
+    sync(_run_chunks(keys, copy))
+    _log_rate('Restored' if restore else 'Backed up', prefix, len(keys), started)
+
+
 def _restore_append_backup(store: Store, target: zarr.Group) -> None:
     _restore_replace_backup(store, target)
     # The marker is retained until commit, so restoration itself is retryable.
@@ -304,12 +379,12 @@ def _restore_append_backup(store: Store, target: zarr.Group) -> None:
                     sync(store.delete(f'{array.path}/{key}'))
                 else:
                     sync(store.delete_dir(f'{array.path}/c/{count // chunk}/'))
-    for key in cast('list[str]', target.attrs['append_backup']):
-        saved = sync(store.get(f'{target.path}/.append-backup/{key}', default_buffer_prototype()))
-        if saved is None:
-            msg = f'Missing committed chunk backup: {key}'
-            raise StorageError(msg)
-        sync(store.set(key, saved))
+    _copy_backup(
+        store,
+        f'{target.path}/.append-backup',
+        cast('list[str]', target.attrs['append_backup']),
+        restore=True,
+    )
 
 
 def _save_append_backup(store: Store, target: zarr.Group, count: int) -> None:
@@ -326,14 +401,12 @@ def _save_append_backup(store: Store, target: zarr.Group, count: int) -> None:
         # time slab is a prefix containing the spatial chunk objects.
         if array.ndim == 1:
             chunk_key = array.metadata.encode_chunk_key((count // chunk,))
-            keys_to_save = [f'{array.path}/{chunk_key}']
-        else:
-            keys_to_save = sync(_keys(store, f'{array.path}/c/{count // chunk}/'))
-        for key in keys_to_save:
-            value = sync(store.get(key, default_buffer_prototype()))
-            if value is not None:
-                sync(store.set(f'{target.path}/.append-backup/{key}', value))
+            key = f'{array.path}/{chunk_key}'
+            if sync(store.exists(key)):
                 keys.append(key)
+        else:
+            keys.extend(sync(_keys(store, f'{array.path}/c/{count // chunk}/')))
+    _copy_backup(store, f'{target.path}/.append-backup', keys)
     # Publish the manifest only after every backup is durable, before mutation.
     target.attrs['append_backup'] = keys
 
@@ -344,12 +417,7 @@ def _restore_replace_backup(store: Store, target: zarr.Group) -> None:
     backup = cast('dict[str, list[str]]', target.attrs['replace_backup'])
     for prefix in backup['prefixes']:
         sync(store.delete_dir(prefix))
-    for key in backup['keys']:
-        saved = sync(store.get(f'{target.path}/.replace-backup/{key}', default_buffer_prototype()))
-        if saved is None:
-            msg = f'Missing replacement chunk backup: {key}'
-            raise StorageError(msg)
-        sync(store.set(key, saved))
+    _copy_backup(store, f'{target.path}/.replace-backup', backup['keys'], restore=True)
     attrs = dict(target.attrs)
     attrs.pop('replace_backup')
     attrs['write_state'] = 'complete'
@@ -465,12 +533,7 @@ def replace_blocks(
                 _replace_staged(target.get_array(name), staged, indices)
             finally:
                 cast('mmap', staged.base).close()
-    attrs = dict(target.attrs)
-    attrs.pop('replace_backup')
-    attrs['write_state'] = 'complete'
-    target.attrs.put(attrs)
-    zarr.consolidate_metadata(store)
-    sync(store.delete_dir(f'{group}/.replace-backup/'))
+    _commit_write(store, target, 'replace')
 
 
 def _save_replace_backup(
@@ -487,36 +550,44 @@ def _save_replace_backup(
             prefixes.extend(
                 f'{array.path}/c/{chunk}/' for chunk in np.unique(indices // array.chunks[0])
             )
-    keys = []
-    for prefix in prefixes:
-        for key in sync(_keys(store, prefix)):
-            value = sync(store.get(key, default_buffer_prototype()))
-            if value is None:
-                msg = f'Chunk disappeared while preparing replacement: {key}'
-                raise StorageError(msg)
-            sync(store.set(f'{target.path}/.replace-backup/{key}', value))
-            keys.append(key)
+    keys = [key for prefix in prefixes for key in sync(_keys(store, prefix))]
+    _copy_backup(store, f'{target.path}/.replace-backup', keys)
     root.update_attributes(dict(root.attrs))
     target.attrs.update(write_state='writing', replace_backup={'prefixes': prefixes, 'keys': keys})
 
 
+def _spatial_tiles(array: zarr.Array) -> Iterator[tuple[slice, slice]]:
+    _, lat_step, lon_step = array.chunks
+    for lat, lon in product(range(0, array.shape[1], lat_step), range(0, array.shape[2], lon_step)):
+        yield slice(lat, lat + lat_step), slice(lon, lon + lon_step)
+
+
 def _replace_staged(array: zarr.Array, values: np.memmap, indices: np.ndarray) -> None:
-    time_step, lat_step, lon_step = array.chunks
-    for chunk in np.unique(indices // time_step):
-        selected = np.flatnonzero(indices // time_step == chunk)
-        start, stop = int(chunk * time_step), min(int((chunk + 1) * time_step), array.shape[0])
-        for lat, lon in product(
-            range(0, array.shape[1], lat_step), range(0, array.shape[2], lon_step)
-        ):
-            spatial = (slice(lat, lat + lat_step), slice(lon, lon + lon_step))
-            selection = (slice(start, stop), *spatial)
-            block = np.asarray(array[selection])
-            rows = indices[selected] - start
-            replacement = values[(selected, *spatial)]
-            if np.array_equal(block[rows], replacement, equal_nan=True):
-                continue
+    started = time.monotonic()
+    step = array.chunks[0]
+    chunks = indices // step
+    written = 0
+
+    async def replace(item: tuple[int, np.ndarray, tuple[slice, slice]]) -> None:
+        nonlocal written
+        start, selected, spatial = item
+        selection = (slice(start, min(start + step, array.shape[0])), *spatial)
+        block = np.asarray(await array.async_array.getitem(selection))
+        rows = indices[selected] - start
+        replacement = values[(selected, *spatial)]
+        if not np.array_equal(block[rows], replacement, equal_nan=True):
             block[rows] = replacement
-            array[selection] = block
+            await array.async_array.setitem(selection, block)
+            written += 1
+
+    def tiles():
+        for chunk in np.unique(chunks):
+            selected = np.flatnonzero(chunks == chunk)
+            for spatial in _spatial_tiles(array):
+                yield int(chunk * step), selected, spatial
+
+    sync(_run_chunks(tiles(), replace))
+    _log_rate('Replaced', array.path, written, started)
 
 
 def write_batch(
@@ -637,12 +708,7 @@ def write_batches(  # noqa: C901, PLR0912, PLR0915
         }
         _copy_staged(target, staged, count, written)
         del staged
-    final_attrs = dict(target.attrs)
-    final_attrs.pop('append_backup', None)
-    final_attrs.update(committed_length=count + written, write_state='complete')
-    target.attrs.put(final_attrs)
-    zarr.consolidate_metadata(store)
-    sync(store.delete_dir(f'{group}/.append-backup/'))
+    _commit_write(store, target, 'append', committed_length=count + written)
 
 
 def write_blocks(
@@ -654,45 +720,60 @@ def write_blocks(
     time_chunk: int = 128,
 ) -> None:
     """Stage up to 128 daily fields on disk and append, including to partial chunks."""
-    log = logging.getLogger(__name__)
     directory = Path(work_dir).expanduser()
     directory.mkdir(parents=True, exist_ok=True)
     days = iter(datasets)
     while (first := next(days, None)) is not None:
-        if time_chunk < 1 or first.attrs.get('storage_schema') != SCHEMA:
-            msg = 'A prepared dataset and positive chunk sizes are required'
+        if time_chunk < 1:
+            msg = 'A positive time chunk size is required'
             raise StorageError(msg)
-        signature = _signature(first)
         with TemporaryDirectory(prefix='weatheasy-weather-', dir=directory) as temporary:
-            template = first.isel(time=slice(0, 0)).copy()
-            filenames = {
-                name: Path(temporary) / f'{index}.raw'
-                for index, name in enumerate(['time', *(str(name) for name in first.data_vars)])
-            }
-            log.info('Staging %s: up to 128 days in %s', group, temporary)
-            written = 0
-            previous = None
-            for day in chain((first,), islice(days, 127)):
-                if _signature(day) != signature:
-                    msg = 'A batch has a conflicting grid, CRS, variables or units'
-                    raise StorageError(msg)
-                if previous is not None and day.time.to_numpy()[0] <= previous:
-                    msg = 'New timestamps must follow all previous batches'
-                    raise StorageError(msg)
-                for name, filename in filenames.items():
-                    values = (
-                        day.time.to_numpy().astype('datetime64[s]').astype(np.int64)
-                        if name == 'time'
-                        else day[name].to_numpy()
-                    )
-                    with filename.open('ab') as stream:
-                        values.tofile(stream)
-                written += day.sizes['time']
-                previous = day.time.to_numpy()[-1]
-            del first, day, values
-            log.info('Writing %s: %s days', group, written)
-            write_staged(store, group, template, filenames, written, time_chunk=time_chunk)
-        log.info('Saved %s: %s days', group, written)
+            block = stage_block(group, chain((first,), islice(days, 127)), Path(temporary))
+            del first
+            write_staged(store, group, *block, time_chunk=time_chunk)
+
+
+def stage_block(
+    group: str, datasets: Iterable[xr.Dataset], directory: Path
+) -> tuple[xr.Dataset, dict[str, Path], int]:
+    """Stage a nonempty stream in a fresh directory owned by the caller."""
+    days = iter(datasets)
+    first = next(days)
+    if first.attrs.get('storage_schema') != SCHEMA:
+        msg = 'A prepared dataset is required'
+        raise StorageError(msg)
+    signature = _signature(first)
+    template = first.isel(time=slice(0, 0)).copy(deep=True)
+    filenames = {
+        name: directory / f'{index}.raw'
+        for index, name in enumerate(['time', *(str(name) for name in first.data_vars)])
+    }
+    _LOG.info('Staging %s in %s', group, directory)
+    written = 0
+    elapsed = 0.0
+    previous = None
+    for day in chain((first,), days):
+        started = time.monotonic()
+        if _signature(day) != signature:
+            msg = 'A batch has a conflicting grid, CRS, variables or units'
+            raise StorageError(msg)
+        if previous is not None and day.time.to_numpy()[0] <= previous:
+            msg = 'New timestamps must follow all previous batches'
+            raise StorageError(msg)
+        for name, filename in filenames.items():
+            values = (
+                day.time.to_numpy().astype('datetime64[s]').astype(np.int64)
+                if name == 'time'
+                else day[name].to_numpy()
+            )
+            with filename.open('ab') as stream:
+                values.tofile(stream)
+        written += day.sizes['time']
+        previous = day.time.to_numpy()[-1]
+        elapsed += time.monotonic() - started
+    size = sum(path.stat().st_size for path in filenames.values())
+    _LOG.info('Staged %s: %d days, %.1f MiB in %.2f s', group, written, size / 2**20, elapsed)
+    return template, filenames, written
 
 
 def write_staged(
@@ -705,6 +786,8 @@ def write_staged(
     time_chunk: int,
 ) -> None:
     """Publish local raw daily fields; retain their files until the caller acknowledges commit."""
+    started = time.monotonic()
+    _LOG.info('Writing %s: %s days', group, written)
     if template.attrs.get('storage_schema') != SCHEMA or time_chunk < 1:
         msg = 'A prepared dataset and positive chunk sizes are required'
         raise StorageError(msg)
@@ -744,6 +827,7 @@ def write_staged(
     attrs = dict(
         template.attrs, grid_signature=signature, committed_length=count, write_state='writing'
     )
+    root.update_attributes(dict(root.attrs))
     target.attrs.update(attrs)
     if not count:
         template = template.copy()
@@ -763,12 +847,31 @@ def write_staged(
             _copy_staged(target, {name: staged}, count, written)
         finally:
             cast('mmap', staged.base).close()
-    final_attrs = dict(target.attrs)
-    final_attrs.pop('append_backup', None)
-    final_attrs.update(committed_length=count + written, write_state='complete')
-    target.attrs.put(final_attrs)
+    _commit_write(store, target, 'append', committed_length=count + written)
+    _LOG.info('Saved %s: %s days in %.2f s', group, written, time.monotonic() - started)
+
+
+def _commit_write(
+    store: Store,
+    target: zarr.Group,
+    operation: Literal['append', 'replace'],
+    *,
+    committed_length: int | None = None,
+) -> None:
+    started = time.monotonic()
+    attrs = dict(target.attrs)
+    attrs.pop(f'{operation}_backup', None)
+    if committed_length is not None:
+        attrs['committed_length'] = committed_length
+    attrs['write_state'] = 'complete'
+    target.attrs.put(attrs)
     zarr.consolidate_metadata(store)
-    sync(store.delete_dir(f'{group}/.append-backup/'))
+    _LOG.info('Published %s metadata in %.2f s', target.path, time.monotonic() - started)
+    started = time.monotonic()
+    sync(store.delete_dir(f'{target.path}/.{operation}-backup/'))
+    _LOG.info(
+        'Cleaned up %s %s backup in %.2f s', target.path, operation, time.monotonic() - started
+    )
 
 
 def _copy_staged(
@@ -777,25 +880,31 @@ def _copy_staged(
     for name, source_array in staged.items():
         output = target.get_array(name)
         output.resize((count + written, *output.shape[1:]))
-        step = output.chunks[0]
-        for chunk_index in range(count // step, (count + written - 1) // step + 1):
-            first = max(count, chunk_index * step)
-            stop = min((chunk_index + 1) * step, count + written)
-            # Align each destination chunk, including a partial committed chunk.
-            if first < stop:
-                source_time = slice(first - count, stop - count)
-                if output.ndim == 1:
-                    output[first:stop] = source_array[source_time]
-                else:
-                    for lat in range(0, output.shape[1], output.chunks[1]):
-                        for lon in range(0, output.shape[2], output.chunks[2]):
-                            spatial = (
-                                slice(lat, lat + output.chunks[1]),
-                                slice(lon, lon + output.chunks[2]),
-                            )
-                            output[(slice(first, stop), *spatial)] = source_array[
-                                (source_time, *spatial)
-                            ]
+        _write_tiles(output, source_array, count, written)
+
+
+def _write_tiles(output: zarr.Array, source: np.memmap, count: int, written: int) -> None:
+    started = time.monotonic()
+    step = output.chunks[0]
+
+    def tiles():
+        for offset in range(count - count % step, count + written, step):
+            first, stop = max(count, offset), min(offset + step, count + written)
+            if output.ndim == 1:
+                yield first, stop, ()
+            else:
+                for spatial in _spatial_tiles(output):
+                    yield first, stop, spatial
+
+    async def write(item: tuple[int, int, tuple[slice, ...]]) -> None:
+        first, stop, spatial = item
+        await output.async_array.setitem(
+            (slice(first, stop), *spatial),
+            source[(slice(first - count, stop - count), *spatial)],
+        )
+
+    total = sync(_run_chunks(tiles(), write))
+    _log_rate('Wrote', output.path, total, started)
 
 
 def _write_time_batch(
