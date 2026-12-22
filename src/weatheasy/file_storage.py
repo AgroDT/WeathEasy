@@ -22,6 +22,9 @@ if TYPE_CHECKING:
     from fsspec import AbstractFileSystem
 
 
+CHUNK_CONCURRENCY = 16
+
+
 @dataclass(frozen=True)
 class FileStore:
     """A filesystem and root already resolved by the caller."""
@@ -83,7 +86,9 @@ def get_file_store(
                 import s3fs  # noqa: PLC0415
             except ImportError as exc:
                 raise S3ImportError from exc
-            filesystem = s3fs.S3FileSystem()
+            filesystem = s3fs.S3FileSystem(
+                config_kwargs={'max_pool_connections': CHUNK_CONCURRENCY}
+            )
         return FileStore(filesystem, location[5:])
     if filesystem is not None:
         msg = 'An S3 filesystem can only be used with an s3:// URI'

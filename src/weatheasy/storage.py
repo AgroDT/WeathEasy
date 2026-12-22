@@ -34,12 +34,14 @@ import numpy as np
 import rioxarray
 import xarray as xr
 import zarr
+from fsspec.implementations.asyn_wrapper import AsyncFileSystemWrapper
 from xarray.coding.times import decode_cf_datetime
 from zarr.core.buffer import default_buffer_prototype
 from zarr.core.sync import sync
 from zarr.storage import FsspecStore, LocalStore
 
 from weatheasy.error import S3ImportError
+from weatheasy.file_storage import CHUNK_CONCURRENCY as _CHUNK_CONCURRENCY
 
 
 if TYPE_CHECKING:
@@ -56,7 +58,6 @@ if TYPE_CHECKING:
 SCHEMA = 'weatheasy-coordinate-v1'
 DIMS = ('time', 'latitude', 'longitude')
 TIME_COORDINATE_CHUNK = 1024
-_CHUNK_CONCURRENCY = 16
 _LOG = logging.getLogger(__name__)
 
 
@@ -336,7 +337,14 @@ def _copy_backup(store: Store, prefix: str, keys: list[str], *, restore: bool = 
     started = time.monotonic()
     # s3fs._cp_file does an extra HEAD to decide whether to use multipart copy.
     # Weather and coordinate chunks are small enough for a single CopyObject.
-    server_copy = getattr(store.fs, '_copy_basic', None) if isinstance(store, FsspecStore) else None
+    fs = store.fs if isinstance(store, FsspecStore) else None
+    # The CLI shares a synchronous s3fs client with the download cache. Its
+    # private copy coroutine must run on the client's own event loop.
+    loop = None
+    if isinstance(fs, AsyncFileSystemWrapper):
+        fs = fs.sync_fs
+        loop = getattr(fs, 'loop', None)
+    server_copy = getattr(fs, '_copy_basic', None)
     root = store.path.rstrip('/') if isinstance(store, FsspecStore) else ''
 
     async def copy(key: str) -> None:
@@ -346,7 +354,11 @@ def _copy_backup(store: Store, prefix: str, keys: list[str], *, restore: bool = 
             source, destination = destination, source
         if server_copy is not None:
             try:
-                await server_copy(f'{root}/{source}', f'{root}/{destination}')
+                request = server_copy(f'{root}/{source}', f'{root}/{destination}')
+                if loop is not None:
+                    await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(request, loop))
+                else:
+                    await request
             except (NotImplementedError, OSError) as exc:
                 if isinstance(exc, OSError) and exc.errno not in (errno.ENOSYS, errno.ENOTSUP):
                     raise
@@ -388,6 +400,7 @@ def _restore_append_backup(store: Store, target: zarr.Group) -> None:
 
 
 def _save_append_backup(store: Store, target: zarr.Group, count: int) -> None:
+    started = time.monotonic()
     keys = []
     for _, array in target.arrays():
         dimensions = cast('ArrayV3Metadata', array.metadata).dimension_names
@@ -406,7 +419,9 @@ def _save_append_backup(store: Store, target: zarr.Group, count: int) -> None:
                 keys.append(key)
         else:
             keys.extend(sync(_keys(store, f'{array.path}/c/{count // chunk}/')))
-    _copy_backup(store, f'{target.path}/.append-backup', keys)
+    prefix = f'{target.path}/.append-backup'
+    _log_rate('Listed', prefix, len(keys), started)
+    _copy_backup(store, prefix, keys)
     # Publish the manifest only after every backup is durable, before mutation.
     target.attrs['append_backup'] = keys
 
@@ -534,6 +549,7 @@ def _save_replace_backup(
     filenames: dict[str, Path],
     indices: np.ndarray,
 ) -> None:
+    started = time.monotonic()
     prefixes = []
     for name in filenames:
         if name != 'time':
@@ -542,7 +558,9 @@ def _save_replace_backup(
                 f'{array.path}/c/{chunk}/' for chunk in np.unique(indices // array.chunks[0])
             )
     keys = [key for prefix in prefixes for key in sync(_keys(store, prefix))]
-    _copy_backup(store, f'{target.path}/.replace-backup', keys)
+    prefix = f'{target.path}/.replace-backup'
+    _log_rate('Listed', prefix, len(keys), started)
+    _copy_backup(store, prefix, keys)
     root.update_attributes(dict(root.attrs))
     target.attrs.update(write_state='writing', replace_backup={'prefixes': prefixes, 'keys': keys})
 

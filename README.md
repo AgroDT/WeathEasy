@@ -425,7 +425,7 @@ only after publishing the completed append. Existing stores keep their chunk
 layout; this change does not repack stored data.
 Writes stage uncompressed fields in temporary local binary files. A single
 writer schedules up to 16 independent weather chunks at once, including for
-backup and recovery. On failure
+backup and recovery. S3 backups use server-side copy when supported. On failure
 the writer stops scheduling chunks and waits for outstanding operations before
 releasing the mapped files. It publishes the new length only after all writes succeed.
 CFS2 reanalysis stages up to 128 days at a time in `--work-dir`, maps one field

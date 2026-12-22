@@ -961,12 +961,25 @@ def test_parallel_append_drains_inflight_io_and_recovers(
         xr.testing.assert_equal(saved, tiled_field)
 
 
-def test_s3_backup_and_restore_use_server_copy_with_store_prefix(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize('cli', [False, True], ids=['native', 'cli'])
+def test_s3_backup_and_restore_use_server_copy_with_store_prefix(
+    monkeypatch: pytest.MonkeyPatch, *, cli: bool
+):
     from weatheasy import storage
 
     s3fs = pytest.importorskip('s3fs')
-    fs = s3fs.S3FileSystem(asynchronous=True, skip_instance_cache=True)
-    store = get_store('s3://weather/nested/daily.zarr/', filesystem=fs)
+    from weatheasy._cli._storage import Storage
+
+    uri = 's3://weather/nested/daily.zarr/'
+    if cli:
+        client = Storage(uri)
+        store = client.store(uri)
+        fs = client.files(uri).fs
+    else:
+        store = get_store(uri)
+        assert isinstance(store, FsspecStore)
+        fs = store.fs
+    assert isinstance(fs, s3fs.S3FileSystem)
     key = 'daily/TMP/c/0/1/2'
     prefix = 'daily/.append-backup'
     source = f'nested/daily.zarr/{key}'
@@ -975,6 +988,8 @@ def test_s3_backup_and_restore_use_server_copy_with_store_prefix(monkeypatch: py
 
     async def copy(operation: str, *_args, **kwargs):
         assert operation == 'copy_object'
+        if cli:
+            assert asyncio.get_running_loop() is fs.loop
         assert kwargs['Bucket'] == kwargs['CopySource']['Bucket'] == 'weather'
         objects[kwargs['Key']] = objects[kwargs['CopySource']['Key']]
 
@@ -984,6 +999,7 @@ def test_s3_backup_and_restore_use_server_copy_with_store_prefix(monkeypatch: py
     objects[source] = b'damaged'
     storage._copy_backup(store, prefix, [key], restore=True)
     assert objects[source] == b'committed'
+    assert fs.config_kwargs['max_pool_connections'] == storage._CHUNK_CONCURRENCY
 
 
 def test_s3_backup_falls_back_only_for_unsupported_copy(monkeypatch: pytest.MonkeyPatch):
