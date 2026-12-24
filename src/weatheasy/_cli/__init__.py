@@ -2,30 +2,22 @@
 
 from __future__ import annotations
 
-import importlib
 import logging
-from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser, _SubParsersAction
+from argparse import (
+    ArgumentDefaultsHelpFormatter,
+    ArgumentParser,
+    _SubParsersAction,
+)
 from datetime import date
 from pathlib import Path
 
-from weatheasy import const
+from weatheasy.cli import add_store_argument, lazy_command
 
 
 try:
     from weatheasy._version import version
 except ImportError:
     version = 'unknown version'
-
-
-def _store(parser: ArgumentParser, *, source: str = '', required: bool = False) -> None:
-    parser.add_argument(
-        '--store',
-        '-d',
-        '--data',
-        required=required,
-        default=None if required else str(Path.cwd() / 'weatheasy' / f'{source}.zarr'),
-        help='weather Zarr store, local path or s3:// URI',
-    )
 
 
 def _build_parser() -> ArgumentParser:
@@ -38,11 +30,13 @@ def _build_parser() -> ArgumentParser:
         '-v', '--version', action='version', version=version, help='show version and exit'
     )
     groups = parser.add_subparsers(required=True)
-    groups.add_parser(
+    listing = groups.add_parser(
         'list-vars',
         help='list available weather variables',
-        description='List weather variable names and descriptions for each source.',
-    ).set_defaults(handler='list_vars')
+        description='List published variables, descriptions and units in a weather store.',
+    )
+    listing.set_defaults(handler=lazy_command('weatheasy._cli.commands.list_vars'))
+    add_store_argument(listing, required=True)
     _add_query(groups)
     _add_download(groups)
     return parser
@@ -54,8 +48,7 @@ def main(argv: list[str] | None = None, *, configure_logging: bool = True) -> No
         logging.basicConfig(
             format='%(asctime)s %(name)s [%(levelname)s] %(message)s', level=logging.INFO
         )
-    command = importlib.import_module(f'weatheasy._cli.commands.{args.handler}')
-    command.run(args)
+    args.handler(args)
 
 
 def _add_query(groups: _SubParsersAction[ArgumentParser]) -> None:
@@ -67,19 +60,15 @@ def _add_query(groups: _SubParsersAction[ArgumentParser]) -> None:
         ),
     )
     sources = query.add_subparsers(dest='source', required=True)
-    for source, variables in (
-        ('cfs2', const.CFS2_BANDS),
-        ('cmip6', const.CMIP6_VARS),
-        ('era5', const.ERA5_ALL_VARS),
-    ):
+    for source in ('cfs2', 'cmip6', 'era5'):
         sub = sources.add_parser(
             source,
             help=f'query prepared {source.upper()} weather data',
             description=f'Export daily {source.upper()} weather variables for a point to CSV.',
             formatter_class=ArgumentDefaultsHelpFormatter,
         )
-        sub.set_defaults(handler='query')
-        _store(sub, source=source)
+        sub.set_defaults(handler=lazy_command('weatheasy._cli.commands.query'), parser=sub)
+        add_store_argument(sub, source=source)
         sub.add_argument(
             'begin', type=date.fromisoformat, help='first date, inclusive (YYYY-MM-DD)'
         )
@@ -92,7 +81,6 @@ def _add_query(groups: _SubParsersAction[ArgumentParser]) -> None:
         )
         sub.add_argument(
             'variables',
-            choices=variables,
             nargs='+',
             metavar='var',
             help='weather variable names; use list-vars to see available variables',
@@ -128,8 +116,14 @@ def _add_download(groups: _SubParsersAction[ArgumentParser]) -> None:
             ),
             formatter_class=ArgumentDefaultsHelpFormatter,
         )
-        sub.set_defaults(handler=f'download_{source}')
-        _store(sub, source=source)
+        sub.set_defaults(
+            handler=lazy_command(
+                'weatheasy._cli.commands.download_cmip6'
+                if source == 'cmip6'
+                else 'weatheasy._cli.commands.download_reanalysis'
+            )
+        )
+        add_store_argument(sub, source=source)
         sub.add_argument('--proxy', metavar='URL', help='proxy URL for weather source requests')
         sub.add_argument(
             '--download-cache',

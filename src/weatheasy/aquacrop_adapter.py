@@ -1,6 +1,6 @@
 """Read prepared ERA5 weather for AquaCrop and calculate daily FAO-56 ET0.
 
-Use the daily mean temperature as the input to ET0.
+The selected mean temperature drives ET0, independently of daily extrema.
 """
 
 from __future__ import annotations
@@ -10,10 +10,13 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from weatheasy.query import Coords, get_era5_data
+from weatheasy.catalog import catalog
+from weatheasy.query import Coords, read_era5_point
 
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from numpy.typing import ArrayLike, NDArray
     from zarr.abc.store import Store
 
@@ -34,7 +37,7 @@ def saturation_vapour_pressure(temperature: ArrayLike) -> NDArray[np.float64]:
     return np.asarray(0.6108 * np.exp(17.27 * t / (t + 237.3)))
 
 
-def extraterrestrial_radiation(latitude: float, day_of_year: ArrayLike) -> NDArray[np.float64]:
+def extraterrestrial_radiation(latitude: ArrayLike, day_of_year: ArrayLike) -> NDArray[np.float64]:
     """Daily Ra (MJ/m²/day), equations 21–25; latitude in degrees.
 
     Clipping the sunset cosine handles polar night/day. FAO-56 notes limited
@@ -95,7 +98,7 @@ def et0_fao56(
 
     Inputs: temperatures in °C, RH in %, wind in m/s at wind_height metres,
     pressure in kPa, Rs/Rs0 in MJ/m²/day. Arrays broadcast; scalars produce a
-    zero-dimensional array. t_mean is explicit so the daily mean can be used
+    zero-dimensional array. t_mean is explicit so an independent mean can be used
     without changing Tmin/Tmax. NaN propagates; nonpositive ET0 is returned as
     calculated, with the AquaCrop adapter applying its output policy separately.
     """
@@ -121,19 +124,24 @@ def get_weather_data(
     altitude: float,
     start: date,
     end: date,
+    variables: Mapping[str, str] | None = None,
 ) -> np.recarray:
     """Return inclusive daily tmin/tmax (°C), pr/et0 (mm/day) records.
 
-    altitude is elevation above sea level in metres, used only for clear-sky
-    radiation. WIND is the prepared mean hourly speed at 10 m. Precipitation
-    below 1 mm is set to zero and nonpositive ET0 is returned as NaN.
+    Map any standard input name to a published field with the same units.
+    The selected field must cover the point. Missing days stay missing.
+    Elevation in metres affects only clear-sky radiation.
     """
-    raw = get_era5_data(
+    snapshot = catalog(store, 'era5')
+    roles = ('TMIN', 'TMAX', 'WIND', 'PRES', 'RH', 'DSWRF', 'TMP', 'PRATE')
+    inputs = snapshot.inputs(roles, variables)
+    raw = read_era5_point(
         store=store,
+        snapshot=snapshot,
         begin=start,
         end=end,
         coords=Coords(latitude, longitude),
-        variables=['TMIN', 'TMAX', 'WIND', 'PRES', 'RH', 'DSWRF', 'TMP', 'PRATE'],
+        variables=[field.name for field in inputs.values()],
     ).astype(np.float64)
     t_min, t_max, wind, pressure, humidity, solar, mean, precip = raw
     days = np.array(

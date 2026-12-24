@@ -83,7 +83,7 @@ async def test_store_created_once_per_lifespan_off_loop(
         async with app.router.lifespan_context(app) as app_state:
             assert app_state is not None
             assert len(stores_created) == 1
-            assert set(app_state) == {'settings', 'variables', f'{source}_repository'}
+            assert f'{source}_repository' in app_state
             startup_finished.set()
 
     try:
@@ -313,4 +313,8 @@ def test_storage_timeout_returns_504_before_streaming(monkeypatch: pytest.Monkey
         assert response.json() == {'detail': 'Storage read timed out'}
         assert cancelled.is_set()
         assert client.app_state['era5_repository'].read_limiter.borrowed_tokens == 0
-        assert client.get('/variables').status_code == 200
+        cancelled.clear()
+        assert client.get('/variables').status_code == 504
+        assert cancelled.is_set()
+        assert client.app_state['discovery_limiter'].borrowed_tokens == 0
+        assert client.get('/livez').status_code == 200

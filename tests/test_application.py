@@ -9,8 +9,9 @@ import zarr
 from zarr.abc.store import Store
 
 from weatheasy import const, download
+from weatheasy.error import CFS2Error
 from weatheasy.query import Coords, get_cfs2_data, get_cmip6_data
-from weatheasy.storage import get_store, open_dataset
+from weatheasy.storage import get_store, open_dataset, prepare_dataset, write_batch
 from weatheasy.util import get_storage
 
 
@@ -85,6 +86,30 @@ def test_cmip6_download_getter_resume_and_cli(
     )
     main(configure_logging=False)
     assert target.read_text() == 'DATE,tas\n2000-02-29,290\n'
+
+
+def test_cmip6_daily_precipitation_integrates_mean_flux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(const, 'CMIP6_FIRST_YEAR', 2000)
+    monkeypatch.setattr(const, 'CMIP6_LAST_YEAR', 2000)
+    monkeypatch.setattr(const, 'CMIP6_VARS', {'pr': const.CMIP6_VARS['pr']})
+    source = tmp_path / 'pr.nc'
+    rates = np.array([[[0.0001, np.nan], [0, 0.00025]]], dtype='float32')
+    xr.Dataset(
+        {'pr': (('time', 'lat', 'lon'), rates, {'units': 'kg m-2 s-1'})},
+        coords={'time': [np.datetime64('2000-01-01T12')], 'lat': [0, 1], 'lon': [0, 1]},
+    ).to_netcdf(source)
+    monkeypatch.setattr(download, '_load_cmip6_dataset', lambda *_: source)
+    store = get_store(tmp_path / 'prepared')
+    download.download_cmip6_data(store)
+    with open_dataset(store, 'pr') as result:
+        np.testing.assert_allclose(result.pr, [[[8.64, np.nan], [0, 21.6]]], rtol=1e-6)
+        assert result.pr.attrs['units'] == 'mm/day'
+        assert result.pr.attrs['cell_methods'] == 'time: sum'
+        assert result.pr.attrs['long_name'] == 'Daily precipitation, mm/day'
+        assert result.pr.attrs['long_name_ru'] == 'Суточные осадки, мм/сутки'
+        assert result.attrs['source_units'] == {'pr': 'kg m-2 s-1'}
 
 
 def write_grib(path: Path, when: datetime, values: list[tuple[int, ...]]):
@@ -222,17 +247,27 @@ def test_cfs2_public_download_extrema_missing_and_resume(
     check_forecast_replacement(root, monkeypatch, tmp_path / 'work')
 
 
+def prepare_previous_forecast(root: zarr.Group):
+    with open_dataset(root.store, 'forecast/pgb') as raw:
+        output = prepare_dataset(raw[['RH']].rename(RH='humidity-index').load(), crs=raw.rio.crs)
+    output.attrs.update(depends_on=['forecast/pgb'], forecast_updated='2026-09-22')
+    write_batch(root.store, 'forecast/local', output)
+    # Both previous provider grids must be removed before either new write.
+    for path in ('forecast/flx', 'forecast/pgb'):
+        root[path].attrs['old_forecast'] = True
+    previous_reanalysis = {}
+    for kind in ('flx', 'pgb'):
+        with open_dataset(root.store, f'reanalysis/{kind}') as dataset:
+            previous_reanalysis[kind] = dataset.load()
+    return previous_reanalysis
+
+
 def check_forecast_replacement(
     root: zarr.Group,
     monkeypatch: pytest.MonkeyPatch,
     work_dir: Path,
 ):
-    # A sentinel verifies deletion of the previous forecast before any new write.
-    root['forecast'].attrs['old_forecast'] = True
-    previous_reanalysis = {}
-    for kind in ('flx', 'pgb'):
-        with open_dataset(root.store, f'reanalysis/{kind}') as dataset:
-            previous_reanalysis[kind] = dataset.load()
+    previous_reanalysis = prepare_previous_forecast(root)
     original_write = download.write_staged
     monkeypatch.setattr(download, 'utc_now', lambda: datetime(2026, 9, 23, tzinfo=UTC))
     monkeypatch.setattr(download._Cfs2ReanalysisDownloader, '__call__', lambda _self, _day: [])
@@ -250,7 +285,8 @@ def check_forecast_replacement(
         with pytest.raises(ValueError, match='invalid PGB input'):
             download.download_cfs2_data(root.store, work_dir=work_dir)
         assert root[''].attrs['updated'] == '2026-09-22'
-        assert root['forecast'].attrs['old_forecast']
+        assert root['forecast/pgb'].attrs['old_forecast']
+        assert 'source_changed_from' not in root['forecast/local'].attrs
         with open_dataset(root.store, 'forecast/pgb') as previous:
             np.testing.assert_allclose(previous.RH, 60)
         assert not list(work_dir.glob('weatheasy-forecast-*'))
@@ -262,7 +298,9 @@ def check_forecast_replacement(
         **kwargs,
     ):
         assert const.CFS2_KEY_UPDATED not in root[''].attrs
-        assert 'forecast' not in root or 'old_forecast' not in root['forecast'].attrs
+        for path in ('forecast/flx', 'forecast/pgb'):
+            assert path not in root or 'old_forecast' not in root[path].attrs
+        assert root['forecast/local'].attrs['source_changed_from'] == '2026-09-19'
         if group == 'forecast/pgb':
             msg = 'simulated interrupted second-grid write'
             raise OSError(msg)
@@ -273,7 +311,6 @@ def check_forecast_replacement(
         with pytest.raises(OSError, match='second-grid'):
             download.download_cfs2_data(root.store, work_dir=work_dir)
         assert const.CFS2_KEY_UPDATED not in root[''].attrs
-        from weatheasy.error import CFS2Error
 
         with pytest.raises(CFS2Error):
             get_cfs2_data(
@@ -297,7 +334,9 @@ def check_forecast_replacement(
         with open_dataset(root.store, f'reanalysis/{kind}') as after:
             xr.testing.assert_identical(after, before)
     assert root[''].attrs['updated'] == '2026-09-23'
-    assert set(root.get_group('forecast').group_keys()) == {'flx', 'pgb'}
+    assert set(root.get_group('forecast').group_keys()) == {'flx', 'pgb', 'local'}
+    assert root['forecast/local'].attrs['forecast_updated'] == '2026-09-22'
+    assert root['forecast/flx'].attrs['forecast_updated'] == '2026-09-23'
     # Direct consumers use a permanent group path; no pointer lookup is needed.
     with xr.open_zarr(root.store, group='forecast/flx', consolidated=False, chunks=None) as direct:
         np.testing.assert_allclose(direct.TMP.to_numpy(), 16.85, atol=1e-4)
@@ -319,7 +358,6 @@ def test_http_prepared_data_uses_getter_without_prepare_imports(
     pytest.importorskip('fastapi')
     from starlette.testclient import TestClient
 
-    from weatheasy.storage import prepare_dataset, write_batch
     from weatheasy.web import create_app
     from weatheasy.web.config import Settings, SourceSettings, SourcesSettings
 

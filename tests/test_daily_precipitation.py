@@ -8,7 +8,7 @@ import pytest
 import xarray as xr
 
 from weatheasy.query import Coords, get_cfs2_data, get_cmip6_data, get_era5_data
-from weatheasy.storage import prepare_dataset, write_batch
+from weatheasy.storage import open_dataset, prepare_dataset, write_batch
 from weatheasy.util import get_storage
 
 
@@ -18,15 +18,14 @@ BEGIN, END = date(2020, 2, 28), date(2020, 3, 1)
 def weather_store(tmp_path: Path, source: str):
     name = 'pr' if source == 'cmip6' else 'PRATE'
     root = get_storage(str(tmp_path / source))
-    scale = 21600 if source == 'cfs2' else 86400
-    raw = np.array([8, np.nan, 2], dtype=np.float32) / scale
+    raw = np.array([8, np.nan, 2], dtype=np.float32)
     dataset = prepare_dataset(
         xr.Dataset(
             {
                 name: (
                     ('time', 'latitude', 'longitude'),
                     np.broadcast_to(raw[:, None, None], (3, 2, 2)).copy(),
-                    {'units': 'kg m-2 s-1'},
+                    {'units': 'mm/day', 'long_name': 'Daily precipitation, mm/day'},
                 )
             },
             coords={
@@ -84,7 +83,7 @@ def test_daily_getter_and_csv_units(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert stdout.getvalue() == expected
 
 
-@pytest.mark.parametrize('source', ['cmip6', 'cfs2'])
+@pytest.mark.parametrize('source', ['cmip6', 'cfs2', 'era5'])
 def test_http_precipitation_units_and_response_shape(
     tmp_path: Path,
     source: str,
@@ -118,4 +117,25 @@ def test_http_precipitation_units_and_response_shape(
             {name: 2, 'date': '2020-03-01'},
         ]
         variables = client.get('/variables').json()
-        assert 'mm/day' in variables[source][name]['en']
+        assert variables[source][name]['units'] == 'mm/day'
+        assert variables[source][name]['en'] == 'Daily precipitation, mm/day'
+
+
+@pytest.mark.parametrize('source', ['cfs2', 'era5'])
+def test_published_precipitation_preserves_units_and_order(tmp_path: Path, source: str):
+    root, _, path = weather_store(tmp_path, source)
+    with open_dataset(root.store, path) as raw:
+        regional = raw.rename({'PRATE': 'rain_local'}).load()
+    regional['rain_local'][:] = 12
+    regional.rain_local.attrs['units'] = 'mm/day'
+    output_path = 'reanalysis/regional' if source == 'cfs2' else 'regional'
+    write_batch(root.store, output_path + '/PRATE', regional)
+    getter = get_cfs2_data if source == 'cfs2' else get_era5_data
+    values = getter(
+        store=root.store,
+        begin=BEGIN,
+        end=BEGIN,
+        coords=Coords(55, 37),
+        variables=['rain_local', 'PRATE'],
+    )
+    np.testing.assert_allclose(values, [[12], [8]])

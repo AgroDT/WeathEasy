@@ -45,7 +45,7 @@ from weatheasy.file_storage import CHUNK_CONCURRENCY as _CHUNK_CONCURRENCY
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Hashable, Iterable, Iterator
+    from collections.abc import Awaitable, Callable, Hashable, Iterable, Iterator, Mapping
     from mmap import mmap
     from os import PathLike
     from typing import Literal
@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     from zarr.abc.store import Store
     from zarr.core.metadata import ArrayV3Metadata
 
-SCHEMA = 'weatheasy-coordinate-v1'
+SCHEMA = 'weatheasy-coordinate-v2'
 DIMS = ('time', 'latitude', 'longitude')
 TIME_COORDINATE_CHUNK = 1024
 _LOG = logging.getLogger(__name__)
@@ -112,13 +112,6 @@ def group_exists(store: Store, group: str) -> bool:
         msg = f'{group} must be a Zarr group'
         raise TypeError(msg)
     return True
-
-
-def pristine_group(store: Store, group: str) -> bool:
-    """Recognize an empty loader-created group; incomplete writes are not empty."""
-    root = zarr.open_group(store, mode='r', zarr_format=3, use_consolidated=False)
-    target = root.get_group(group)
-    return not target.attrs and not any(target.keys())
 
 
 def set_group_attrs(store: Store, group: str, **attrs: Any) -> None:
@@ -265,7 +258,8 @@ def point_indices(
     return nearest(latitudes, latitude), nearest(longitudes, wrapped)
 
 
-def _signature(ds: xr.Dataset) -> str:
+def grid_signature(ds: xr.Dataset) -> str:
+    """Identify a prepared grid and its field metadata independently of the date range."""
     description = {
         'crs': ds.spatial_ref.attrs['crs_wkt'],
         'fields': {
@@ -441,11 +435,19 @@ def _restore_replace_backup(store: Store, target: zarr.Group) -> None:
     sync(store.delete_dir(f'{target.path}/.replace-backup/'))
 
 
+def _committed_length(target: zarr.Group) -> int:
+    schema = target.attrs.get('storage_schema')
+    if schema is not None and schema != SCHEMA:
+        msg = f'{target.path}: unsupported storage schema {schema!r}, expected {SCHEMA!r}'
+        raise StorageError(msg)
+    return int(cast('int', target.attrs.get('committed_length', 0)))
+
+
 def recover_group(store: Store, group: str) -> None:
     """Restore published data before inspecting a group interrupted during writing."""
     root = zarr.open_group(store, mode='r+', zarr_format=3, use_consolidated=False)
     target = root.get_group(group)
-    count = int(cast('int', target.attrs.get('committed_length', 0)))
+    count = _committed_length(target)
     if not count or (
         target.attrs.get('write_state') == 'complete'
         and 'append_backup' not in target.attrs
@@ -479,6 +481,30 @@ def truncate_group(store: Store, group: str, count: int) -> None:
     zarr.consolidate_metadata(store)
 
 
+def invalidate_dependents(store: Store, group: str, first: date) -> None:
+    """Hide all downstream groups, including interrupted writes, before input changes."""
+    root = zarr.open_group(store, mode='r+', zarr_format=3, use_consolidated=False)
+    downstream: dict[str, list[zarr.Group]] = {}
+    for _, node in root.members(max_depth=None):
+        if isinstance(node, zarr.Group):
+            for dependency in cast('list[str]', node.attrs.get('depends_on', [])):
+                downstream.setdefault(dependency, []).append(node)
+
+    pending = [group]
+    visited = {group}
+    while pending:
+        for target in downstream.get(pending.pop(), []):
+            if target.path in visited:
+                continue
+            visited.add(target.path)
+            pending.append(target.path)
+            changed = target.attrs.get('source_changed_from')
+            earliest = min(str(first), str(changed or first))
+            target.attrs.update(source_changed_from=earliest, write_state='writing')
+    if len(visited) > 1:
+        zarr.consolidate_metadata(store)
+
+
 def replace_blocks(
     store: Store, group: str, datasets: Iterable[xr.Dataset], *, work_dir: Path
 ) -> None:
@@ -499,7 +525,7 @@ def replace_blocks(
         }
         written = 0
         for dataset in chain((first,), blocks):
-            if _signature(dataset) != signature:
+            if grid_signature(dataset) != signature:
                 msg = 'Replacement has a conflicting grid, CRS, variables or units'
                 raise StorageError(msg)
             for name, filename in filenames.items():
@@ -525,6 +551,8 @@ def replace_blocks(
         ):
             msg = 'Replacement dates must be distinct existing committed dates'
             raise StorageError(msg)
+        first_day = date.fromisoformat(str(requested[0].astype('datetime64[D]')))
+        invalidate_dependents(store, group, first_day)
         _save_replace_backup(store, root, target, filenames, indices)
         for name, filename in filenames.items():
             if name == 'time':
@@ -638,7 +666,7 @@ def write_batches(  # noqa: C901, PLR0912, PLR0915
     if tile_size < 1 or time_chunk < 1 or dataset.attrs.get('storage_schema') != SCHEMA:
         msg = 'A prepared dataset and positive chunk sizes are required'
         raise StorageError(msg)
-    signature = _signature(dataset)
+    signature = grid_signature(dataset)
     root = zarr.open_group(store, mode='a', zarr_format=3, use_consolidated=False)
     target = root.require_group(group)
     count = int(cast('int', target.attrs.get('committed_length', 0)))
@@ -679,7 +707,10 @@ def write_batches(  # noqa: C901, PLR0912, PLR0915
         written = 0
         previous = None
         while dataset is not None:
-            if dataset.attrs.get('storage_schema') != SCHEMA or _signature(dataset) != signature:
+            if (
+                dataset.attrs.get('storage_schema') != SCHEMA
+                or grid_signature(dataset) != signature
+            ):
                 msg = 'A batch has a conflicting grid, CRS, variables or units'
                 raise StorageError(msg)
             if previous is not None and dataset.time.to_numpy()[0] <= previous:
@@ -751,7 +782,7 @@ def stage_block(
     if first.attrs.get('storage_schema') != SCHEMA:
         msg = 'A prepared dataset is required'
         raise StorageError(msg)
-    signature = _signature(first)
+    signature = grid_signature(first)
     template = first.isel(time=slice(0, 0)).copy(deep=True)
     filenames = {
         name: directory / f'{index}.raw'
@@ -763,7 +794,7 @@ def stage_block(
     previous = None
     for day in chain((first,), days):
         started = time.monotonic()
-        if _signature(day) != signature:
+        if grid_signature(day) != signature:
             msg = 'A batch has a conflicting grid, CRS, variables or units'
             raise StorageError(msg)
         if previous is not None and day.time.to_numpy()[0] <= previous:
@@ -803,7 +834,7 @@ def write_staged(
     root = zarr.open_group(store, mode='a', zarr_format=3, use_consolidated=False)
     target = root.require_group(group)
     count = int(cast('int', target.attrs.get('committed_length', 0)))
-    signature = _signature(template)
+    signature = grid_signature(template)
     if 'storage_schema' in target.attrs and (
         target.attrs['storage_schema'] != SCHEMA or target.attrs.get('grid_signature') != signature
     ):
@@ -951,14 +982,22 @@ def _write_time_batch(
     )
 
 
+def is_published(attrs: Mapping[str, Any]) -> bool:
+    """Recovery alone cannot republish data invalidated by an input change."""
+    return (
+        attrs.get('storage_schema') == SCHEMA
+        and attrs.get('write_state') == 'complete'
+        and 'source_changed_from' not in attrs
+        and 'append_backup' not in attrs
+        and 'replace_backup' not in attrs
+    )
+
+
 def open_dataset(store: Store, group: str) -> xr.Dataset:
     """Open a fully committed group without GRIB ingestion dependencies or Dask."""
     root = zarr.open_group(store, mode='r', zarr_format=3, use_consolidated=False)
     target = root.get_group(group)
-    if (
-        target.attrs.get('storage_schema') != SCHEMA
-        or target.attrs.get('write_state') != 'complete'
-    ):
+    if not is_published(target.attrs):
         msg = 'Group has no completed coordinate-aware dataset'
         raise StorageError(msg)
     ds = xr.open_zarr(
@@ -977,7 +1016,7 @@ def last_date(store: Store, group: str) -> date | None:
     if group not in root:
         return None
     target = root.get_group(group)
-    count = int(cast('int', target.attrs.get('committed_length', 0)))
+    count = _committed_length(target)
     if not count:
         return None
     times = target.get_array('time')

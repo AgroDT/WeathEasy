@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from contextlib import aclosing
 from io import StringIO
 from typing import TYPE_CHECKING
@@ -70,10 +71,12 @@ async def _stream_data(
 
 
 def _row_formatter_factory(sio: StringIO, variables: Sequence[str], format_float: FormatFloat):
+    keys = [json.dumps(name) + ':' for name in variables]
+
     def format_row(date_: date, row: NDArray[np.float32]):
         sio.write('{')
-        for var, val in zip(variables, row, strict=False):
-            sio.write(f'"{var}":')
+        for key, val in zip(keys, row, strict=True):
+            sio.write(key)
             sio.write(format_float(np.float32(val)))
             sio.write(',')
         sio.write(f'"date":"{date_}"}}')

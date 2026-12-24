@@ -226,6 +226,8 @@ def _prepare_months(
     store = inputs.jobs.store
     month = first.replace(day=1)
     capacity = 128 - count % 128
+    if count and group_attrs(store, 'daily').get('write_state') != 'complete':
+        recover_group(store, 'daily')
     while first < latest:
         started = time.monotonic()
         begin = max(month, request_first)
@@ -433,10 +435,11 @@ def _finalize_months(
                 validate_boundary(main, boundary)
                 end = next_month(month) - const.ONE_DAY
                 _validate_midnight(boundary, end + const.ONE_DAY)
+                days = _daily_batches(main, boundary, month, end, bbox)
                 replace_blocks(
                     jobs.store,
                     'daily',
-                    _daily_batches(main, boundary, month, end, bbox),
+                    days,
                     work_dir=inputs.cache.root,
                 )
             finally:

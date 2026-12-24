@@ -1,7 +1,7 @@
 from argparse import Namespace
 
 from weatheasy import download
-from weatheasy._cli._storage import Storage
+from weatheasy.locations import Storage
 
 
 def run(args: Namespace) -> None:

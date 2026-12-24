@@ -82,7 +82,15 @@ credentials. `/variables` lists configured sources and describes their
 variables, and `/era5`, `/cfs2`, `/cmip6` read the corresponding store. A query to
 an unconfigured source returns HTTP 404, and its route is absent from OpenAPI
 and interactive API documentation. Restart the API after changing the configured
-sources. Reading ERA5 requires no CDS credentials.
+sources. Adding fields to a configured store requires no restart. Reading ERA5
+requires no CDS credentials.
+
+`GET /variables` maps each configured source to its published array names.
+Each name has `units`, `en` and `ru` metadata. Request a point with one
+`var` parameter per field, for example `&var=TMP&var=PRATE`. The response
+reserves `date` for the observation date. Unknown or reserved names return
+HTTP 422. A requested group awaiting recovery returns HTTP 503.
+
 The API creates stores for configured sources during startup in a worker thread.
 Store initialization errors prevent startup. Requests reuse those stores; health
 endpoints do not access weather storage.
@@ -272,10 +280,8 @@ Set `--reanalysis-recheck-days N` to change the window, or `0` to disable it.
 The loader records newly incomplete dates per grid in the root
 `cfs2_incomplete_days` attribute before writing their NaN rows. Only marked dates are
 eligible for recheck, and the marker is removed after successful publication.
-There is no scan or automatic repair of unmarked gaps written by older versions.
-Those require a separate, explicitly run one-off repair. Dates absent from the
-time coordinate also require a separate repair; the loader replaces existing
-days rather than inserting new timestamps.
+Unmarked gaps and dates missing from the time coordinate require separate repair.
+The loader only replaces rows for existing timestamps.
 Only a complete set of four valid six-hourly source files is used for repair.
 Older gaps remain unchanged. Reanalysis and forecast stores and API selection
 rules remain separate and unchanged.
@@ -296,12 +302,12 @@ weatheasy query {cfs2,cmip6,era5} --store STORE -o PATH begin end latitude longi
 
 Where:
 
-  - `STORE` is the same as for downloading
-  - `PATH` is a path to write results to (by default, results are output to
-    console)
-  - `begin`, `end` are inclusive date range boundaries in ISO format (yyyy-mm-dd)
-  - `latitude`, `longitude` are target coordinates in EPSG:4326 coordinate
-    reference system (decimal degrees WGS84)
+- `STORE` is the same as for downloading
+- `PATH` is a path to write results to (by default, results are output to
+  console)
+- `begin`, `end` are inclusive date range boundaries in ISO format (yyyy-mm-dd)
+- `latitude`, `longitude` are target coordinates in EPSG:4326 coordinate
+  reference system (decimal degrees WGS84)
 
 Use `--precision` to choose the number of decimal places in CSV values.
 
@@ -309,7 +315,7 @@ The command line must end with a space separated list of target variables to
 query. To print a full list of available variables run:
 
 ```sh
-python3 -m weatheasy list-vars
+python3 -m weatheasy list-vars --store ./era5.zarr
 ```
 
 A full example for CFSv2, Moscow:
@@ -381,12 +387,27 @@ and scheduled updates with durable data in S3.
 
 ## Forecast storage and updates
 
-Each source uses its own Zarr v3 store. Within it, CFS2 has
-`reanalysis/{flx,pgb}` and `forecast/{flx,pgb}`;
-ERA5 has `daily`; CMIP6 has one group per variable.
+Each source uses its own Zarr v3 store. CFS2 owns `reanalysis/{flx,pgb}`
+and `forecast/{flx,pgb}`. ERA5 owns `daily`. CMIP6 uses one group per variable.
 Source metadata such as CFS2’s `updated` and ERA5’s `request_bbox` live at the
-store root. Existing combined stores need their source groups moved into
-separate store roots; there is no automatic migration or legacy-layout fallback.
+store root.
+
+The current storage schema is `weatheasy-coordinate-v2`. The CLI, Python
+getters and HTTP API discover fields from group and array metadata. A field
+is a floating-point array with dimensions `(time, latitude, longitude)`
+and `units`. Provide `long_name` and `long_name_ru` for its descriptions.
+Names must be unique within a source and time segment. CFS2 can reuse a
+name on different grids in reanalysis and forecast. Dates without a field
+in one segment remain missing. Remote discovery requires a consolidated
+metadata index and checks the live commit markers of indexed groups.
+
+External producers can use `weatheasy.storage.prepare_dataset` and `write_batch`.
+After preparation, set `dataset.attrs["depends_on"]` to a list of store-relative
+input group paths. In a CFS2 forecast, also copy the root `updated` value to
+`forecast_updated`. Replacing committed input days marks dependent groups
+with `source_changed_from`. Readers exclude them until their producer rebuilds
+the affected dates and clears that marker. A new forecast issue also hides
+results from the previous issue.
 
 Prepared data uses Zarr v3. Before writing, rioxarray adds CF CRS and coordinate
 metadata, including the product's sphere/ellipsoid parameters and WKT in
@@ -439,7 +460,9 @@ Repaired reanalysis days are staged in `--work-dir` and applied together to each
 affected destination chunk, preserving neighboring days. Original chunk objects
 are backed up under `<group>/.replace-backup/` before the group is marked as
 writing. A failed replacement is restored before retrying or appending; successful
-publication removes the backup.
+publication removes the backup. Before replacing a day, the writer marks downstream
+groups with the earliest `source_changed_from` date. Each producer must
+rebuild its affected output and clear that marker before republication.
 
 CFS2 forecast grids have permanent group paths
 `forecast/flx` and `forecast/pgb`, including when the root store is an
@@ -462,8 +485,8 @@ forecast = xr.open_zarr(
 Updates stage both complete forecast grids on disk while the previous forecast
 remains available. A download or local preparation error leaves the previous
 forecast and its readiness marker intact. Once both grids are staged, the
-downloader clears the root `updated` attribute, deletes the existing `forecast`
-subtree and publishes each grid in one pass. It restores `updated` only after
+downloader clears the root `updated` attribute and replaces its own forecast
+grids in one pass. It restores `updated` only after
 both grids finish successfully. Reanalysis is retained.
 
 **CFS2 data can be unavailable during replacement.** If publication fails,
@@ -490,15 +513,19 @@ weather = get_weather_data(
     altitude=156,  # metres above sea level
     start=date(2020, 6, 1),
     end=date(2020, 6, 30),  # inclusive
+    variables={"TMP": "TMP", "PRATE": "PRATE"},  # optional input mapping
 )
 ```
 
 The result is a NumPy record array with `tmin`, `tmax` (°C), `pr` and `et0`
-(mm/day). The adapter reads existing data and computes ET0 in memory.
+(mm/day). The adapter reads existing data and computes ET0 in memory. The optional
+`variables` mapping selects published arrays for any input, for example
+`{"PRATE": "local_rain"}`. Each field must use the expected units and cover
+the requested location. Missing days stay missing.
 
 ET0 uses the daily [FAO-56 equations](https://www.fao.org/4/x0490e/x0490e08.htm),
-with `TMP` as its mean temperature instead of the standard
-`(Tmin + Tmax)/2`. Tmin/Tmax remain raw for output and radiation calculations.
+using the selected mean temperature. The selected minimum and maximum
+temperatures drive the output and radiation calculations.
 The stored daily `WIND` is converted from 10 m to 2 m; elevation only determines
 clear-sky radiation. The agreed cloud factor is limited to 0.05–1, including a
 small denominator when clear-sky radiation is zero. Polar-night results are an
@@ -514,8 +541,7 @@ After cloning this repository, initialize the development environment with:
 uv sync --all-extras --frozen
 ```
 
-Run the complete test suite with all optional dependencies and show reasons for
-any skipped tests:
+Run the complete test suite and show reasons for any skipped tests:
 
 ```sh
 uv run --all-extras --frozen pytest
@@ -547,7 +573,6 @@ export AWS_ACCESS_KEY_ID=minioadmin
 export AWS_SECRET_ACCESS_KEY=minioadmin
 ```
 
-
 ### Daily retrieval and precipitation units
 
 A date interval returns one row for **each day**, including both endpoints.
@@ -555,18 +580,11 @@ Unavailable days remain missing (`NA` in CSV, `null` in JSON, `NaN` in Python).
 Hourly interpolation and weekly, monthly, yearly, or full-period weather
 aggregation are not provided in this version.
 
-The public Python getters, CLI CSV, and HTTP responses return precipitation in
-**mm/day** for every source: CFS2/ERA5 `PRATE` and CMIP6 `pr`.
-This changes the numeric units of precipitation returned by earlier
-versions. Consumers must no longer multiply getter results by 86400 or 21600.
-Column names, requested column order, and response shapes are unchanged.
-
-Native Zarr arrays retain their source units: CFS2 `PRATE` is the sum of four
-six-hour rates (multiply by 21600 for mm/day); ERA5 `PRATE` and CMIP6 `pr` are
-rates (multiply by 86400). Direct
-xarray/Zarr consumers must account for this difference from public retrieval.
-Other units retain their existing source contracts: CMIP6 temperature is K,
-CFS2/ERA5 temperature is °C; CFS2 pressure is Pa, ERA5 pressure is hPa.
+Prepared Zarr arrays, Python getters, CLI CSV and HTTP responses use **mm/day**
+for CFS2 and ERA5 `PRATE` and CMIP6 `pr`. Ingestion integrates the source
+rates once. Migrate or rebuild older stores before using this release.
+CMIP6 temperature is K, CFS2 and ERA5 temperature is °C. CFS2 pressure is Pa
+and ERA5 pressure is hPa.
 
 ### Agroclimate summaries
 

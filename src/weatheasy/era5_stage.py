@@ -18,7 +18,13 @@ from zarr.storage import LocalStore
 
 from weatheasy import const
 from weatheasy.raw_cache import default_work_dir
-from weatheasy.storage import StorageError, _signature, group_attrs, set_group_attrs, write_staged
+from weatheasy.storage import (
+    StorageError,
+    grid_signature,
+    group_attrs,
+    set_group_attrs,
+    write_staged,
+)
 
 
 if TYPE_CHECKING:
@@ -85,7 +91,7 @@ class DailyStage:
 
     def check_compatible(self, day: xr.Dataset) -> None:
         """Check the first reduced day from new monthly inputs against retained staging."""
-        if self.written and _signature(day) != _signature(self.template):
+        if self.written and grid_signature(day) != grid_signature(self.template):
             msg = 'ERA5 staging has a conflicting grid, CRS, variables or units'
             raise StorageError(msg)
 

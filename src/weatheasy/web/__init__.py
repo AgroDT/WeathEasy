@@ -11,7 +11,8 @@ from .repository import StorageReadTimeoutError
 from .routes import cfs2_router, cmip6_router, common_router, era5_router
 from .state import AppState, create_state
 from weatheasy import __version__
-from weatheasy.error import BaseValueError
+from weatheasy.error import BaseValueError, CFS2Error
+from weatheasy.storage import StorageError
 
 
 async def handle_value_error(_request: Request, err: BaseValueError) -> JSONResponse:
@@ -20,6 +21,12 @@ async def handle_value_error(_request: Request, err: BaseValueError) -> JSONResp
 
 async def handle_storage_timeout(_request: Request, _err: StorageReadTimeoutError) -> JSONResponse:
     return JSONResponse({'detail': 'Storage read timed out'}, 504)
+
+
+async def handle_unavailable_data(
+    _request: Request, _err: StorageError | CFS2Error
+) -> JSONResponse:
+    return JSONResponse({'detail': 'Weather data unavailable'}, 503)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -31,7 +38,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(_app: FastAPI) -> AsyncGenerator[AppState]:
         # All sources share a budget separate from response streaming.
         limiter = CapacityLimiter(40)
-        yield await to_thread.run_sync(create_state, settings, limiter, limiter=limiter)
+        # Discovery reads only metadata and stays available during long point queries.
+        discovery_limiter = CapacityLimiter(4)
+        yield await to_thread.run_sync(
+            create_state, settings, limiter, discovery_limiter, limiter=limiter
+        )
 
     app = FastAPI(
         title='WeathEasy',
@@ -40,6 +51,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         exception_handlers={
             BaseValueError: handle_value_error,
             StorageReadTimeoutError: handle_storage_timeout,
+            StorageError: handle_unavailable_data,
+            CFS2Error: handle_unavailable_data,
         },
         lifespan=lifespan,
     )

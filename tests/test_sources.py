@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from datetime import date
+
 import numpy as np
 import pytest
 import xarray as xr
 from zarr.storage import MemoryStore
 
-from weatheasy import const
+from weatheasy import const, download
 from weatheasy.sources import read_grib, read_netcdf
 from weatheasy.storage import open_dataset, select_point, write_batch
 
@@ -13,6 +15,7 @@ from weatheasy.storage import open_dataset, select_point, write_batch
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Literal
 
 
 def grib_fixture(path: Path, *, gaussian: bool = False, spacing: int = 1):
@@ -131,6 +134,56 @@ def test_netcdf_cmip6_actual_ascending_latitude(tmp_path: Path, source_attrs: di
     assert result.rio.crs.to_epsg() == 4326
     assert result.attrs['source_units'] == {'tas': source_attrs.get('units')}
     np.testing.assert_array_equal(result.tas, original.tas)
+
+
+@pytest.mark.parametrize(('product', 'step'), [('forecast', 'instant'), ('reanalysis', 'avg')])
+def test_cfs2_integrates_four_rates_and_publishes_missing_days(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    product: Literal['reanalysis', 'forecast'],
+    step: str,
+):
+    ec = pytest.importorskip('eccodes')
+    monkeypatch.setattr(const, 'CFS2_FLX_BANDS', {'PRATE': const.CFS2_FLX_BANDS['PRATE']})
+    template = tmp_path / 'template.grb2'
+    grib_fixture(template)
+    paths = []
+    with template.open('rb') as stream:
+        handle = ec.codes_grib_new_from_file(stream)
+    try:
+        for key, value in {
+            'centre': 'kwbc',
+            'parameterCategory': 1,
+            'parameterNumber': 7,
+            'typeOfLevel': 'surface',
+            'level': 0,
+            'stepType': step,
+        }.items():
+            ec.codes_set(handle, key, value)
+        for hour, rate in ((0, 0.0001), (6, 0.0002), (12, 0), (18, 0.0004)):
+            path = tmp_path / f'{hour}.grb2'
+            ec.codes_set(handle, 'dataTime', 100 * hour)
+            ec.codes_set_values(handle, np.full(12, rate))
+            with path.open('wb') as stream:
+                ec.codes_write(handle, stream)
+            paths.append(path)
+    finally:
+        ec.codes_release(handle)
+    sample = download.read_cfs2(paths[0], kind='flx', product=product)
+    assert sample.PRATE.attrs['units'] == 'kg m-2 s-1'
+    np.testing.assert_allclose(sample.PRATE, 0.0001, rtol=1e-6)
+    missing = download._daily_cfs2([], 'flx', date(2026, 9, 21), sample, product=product)
+    daily = download._daily_cfs2(paths, 'flx', date(2026, 9, 22), product=product)
+    store = MemoryStore()
+    group = f'{product}/flx'
+    write_batch(store, group, missing)
+    write_batch(store, group, daily)
+    with open_dataset(store, group) as result:
+        assert np.isnan(result.PRATE[0]).all()
+        np.testing.assert_allclose(result.PRATE[1], 15.12, rtol=1e-6)
+        assert result.PRATE.attrs['units'] == 'mm/day'
+        assert result.PRATE.attrs['cell_methods'] == 'time: sum'
+        assert result.PRATE.attrs['long_name_ru'] == 'Суточные осадки, мм/сутки'
 
 
 def test_pevpr_selects_instant_and_converts_units(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

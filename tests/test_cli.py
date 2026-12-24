@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     [
         ['--help'],
         ['--version'],
-        ['list-vars'],
+        ['list-vars', '--help'],
     ],
 )
 def test_cli_metadata_does_not_import_command_dependencies(arguments: list[str]):
@@ -124,7 +124,8 @@ def test_query_s3_result_reuses_store_filesystem(tmp_path: Path, monkeypatch: py
     import xarray as xr
     from fsspec.implementations.memory import MemoryFileSystem
 
-    from weatheasy._cli import _storage, main
+    from weatheasy import locations
+    from weatheasy._cli import main
     from weatheasy.file_storage import FileStore, get_file_store
     from weatheasy.storage import get_store, prepare_dataset, write_batch
 
@@ -151,10 +152,10 @@ def test_query_s3_result_reuses_store_filesystem(tmp_path: Path, monkeypatch: py
         ),
     )
     fs = MemoryFileSystem()
-    locations = []
+    resolved = []
 
     def files(uri, *, filesystem=None):  # noqa: ANN001
-        locations.append((uri, filesystem))
+        resolved.append((uri, filesystem))
         return FileStore(fs, uri[5:]) if uri.startswith('s3://') else get_file_store(uri)
 
     opened = []
@@ -166,8 +167,8 @@ def test_query_s3_result_reuses_store_filesystem(tmp_path: Path, monkeypatch: py
         opened.append(uri)
         return weather
 
-    monkeypatch.setattr(_storage, 'get_file_store', files)
-    monkeypatch.setattr(_storage, 'get_store', store)
+    monkeypatch.setattr(locations, 'get_file_store', files)
+    monkeypatch.setattr(locations, 'get_store', store)
     main(
         [
             'query',
@@ -185,7 +186,7 @@ def test_query_s3_result_reuses_store_filesystem(tmp_path: Path, monkeypatch: py
         configure_logging=False,
     )
     assert opened == ['s3://weather/prepared']
-    assert locations == [('s3://weather/prepared', None), ('s3://results/query.csv', fs)]
+    assert resolved == [('s3://weather/prepared', None), ('s3://results/query.csv', fs)]
     assert fs.cat('results/query.csv') == b'DATE,tas\n2000-01-01,280.25\n'
 
 
@@ -236,15 +237,15 @@ def test_download_cli_preserves_s3_cache_uri(
 ):
     from fsspec.implementations.memory import MemoryFileSystem
 
-    from weatheasy import download, era5
-    from weatheasy._cli import _storage, main
+    from weatheasy import download, era5, locations
+    from weatheasy._cli import main
     from weatheasy.file_storage import FileStore
 
     fs = MemoryFileSystem()
-    locations = []
+    resolved = []
 
     def files(uri: str, *, filesystem=None):  # noqa: ANN001
-        locations.append(uri)
+        resolved.append(uri)
         assert filesystem is None or filesystem is fs
         return FileStore(fs, uri.removeprefix('s3://'))
 
@@ -253,7 +254,7 @@ def test_download_cli_preserves_s3_cache_uri(
     def prepare(_store, cache, **_kwargs):  # noqa: ANN001
         calls.append(cache)
 
-    monkeypatch.setattr(_storage, 'get_file_store', files)
+    monkeypatch.setattr(locations, 'get_file_store', files)
     monkeypatch.setattr(era5 if source == 'era5' else download, f'download_{source}_data', prepare)
     main(
         [
@@ -266,7 +267,7 @@ def test_download_cli_preserves_s3_cache_uri(
         ],
         configure_logging=False,
     )
-    assert locations == ['s3://weather/raw', 's3://weather/raw']
+    assert resolved == ['s3://weather/raw', 's3://weather/raw']
     assert len(calls) == 1
     assert calls[0].root == 'weather/raw'
     assert calls[0].fs is fs

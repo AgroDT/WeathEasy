@@ -109,8 +109,8 @@ def create_block_days(monkeypatch: pytest.MonkeyPatch):
                 ),
                 'PRATE': (
                     ('time', 'latitude', 'longitude'),
-                    np.full((1, 2, 3), 8 / 86400, 'float32'),
-                    {'units': 'kg m-2 s-1'},
+                    np.full((1, 2, 3), 8, 'float32'),
+                    {'units': 'mm/day'},
                 ),
             },
             coords={
@@ -162,7 +162,7 @@ def assert_block_result(store, processed: list[date], work: Path):  # noqa: ANN0
         )
         np.testing.assert_array_equal(saved.TMP[:, 0, 0], np.arange(152))
         np.testing.assert_allclose(saved.WIND, 5)
-        np.testing.assert_allclose(saved.PRATE * 86400, 8)
+        np.testing.assert_allclose(saved.PRATE, 8)
     assert not list(work.rglob('*.raw'))
 
 
@@ -278,7 +278,10 @@ def test_daily_precipitation_uses_next_midnight(
     month, main, boundary = hourly_month
     day = era5.next_month(month) - const.ONE_DAY if last_day else month
     result = era5.process_day(main, boundary, day)
-    np.testing.assert_allclose(result.PRATE * 86400, expected)
+    np.testing.assert_allclose(result.PRATE, expected)
+    assert result.PRATE.attrs['units'] == 'mm/day'
+    assert result.PRATE.attrs['cell_methods'] == 'time: sum'
+    assert result.PRATE.attrs['long_name_ru'] == 'Суточные осадки, мм/сутки'
 
 
 @pytest.mark.parametrize(
@@ -691,7 +694,7 @@ def test_grib_missing_hour_preserves_other_fields(tmp_path: Path, monkeypatch: p
         assert np.isnan(daily[name]).all()
     np.testing.assert_allclose(daily.SPFH, 0.01467417, atol=1e-8)
     np.testing.assert_allclose(daily.WIND, 5)
-    np.testing.assert_allclose(daily.PRATE * 86400, 12)
+    np.testing.assert_allclose(daily.PRATE, 12)
     main.close()
     boundary.close()
 
@@ -914,7 +917,7 @@ def test_grib_daily_reduction_is_lazy_and_uses_next_midnight(
         'WEASD': 20,
     }.items():
         np.testing.assert_allclose(result[name], expected, atol=1e-4)
-    np.testing.assert_allclose(result.PRATE * 86400, 12, atol=1e-4)
+    np.testing.assert_allclose(result.PRATE, 12, atol=1e-4)
     assert np.isnan(result.TMP[0, 1, 0])
     assert np.isnan(result.TMIN[0, 1, 0])
     assert result.spatial_ref.attrs['semi_major_axis'] == 6371229
@@ -1073,7 +1076,7 @@ def test_rolling_months_reuse_midnights_with_correct_daily_values(
         np.arange(np.datetime64(following), np.datetime64(end)).astype('datetime64[ns]'),
     )
     daily = era5.process_day(main, boundary, following - const.ONE_DAY)
-    np.testing.assert_allclose(daily.PRATE * 86400, 12)
+    np.testing.assert_allclose(daily.PRATE, 12)
     main.close()
     boundary.close()
     loader.release(month)
@@ -1081,11 +1084,11 @@ def test_rolling_months_reuse_midnights_with_correct_daily_values(
     loader.plan(following, end)
     main, boundary = loader.retrieve_period(following, end - const.ONE_DAY, end)
     daily = era5.process_day(main, boundary, following)
-    np.testing.assert_allclose(daily.PRATE * 86400, 19)
+    np.testing.assert_allclose(daily.PRATE, 19)
     np.testing.assert_allclose(daily.TMP, 20)
     np.testing.assert_allclose(daily.WIND, 5)
     daily = era5.process_day(main, boundary, end - const.ONE_DAY)
-    np.testing.assert_allclose(daily.PRATE * 86400, 23)
+    np.testing.assert_allclose(daily.PRATE, 23)
     main.close()
     boundary.close()
     loader.release(following)
@@ -1395,7 +1398,7 @@ def test_daily_tail_and_month_end_only_request_missing_days(
     ]
     with open_dataset(root.store, 'daily') as ds:
         np.testing.assert_array_equal(ds.time, np.arange('2000-01-01', '2000-03-01', dtype='M8[D]'))
-        np.testing.assert_allclose(ds.PRATE.sel(time='2000-02-29') * 86400, 21)
+        np.testing.assert_allclose(ds.PRATE.sel(time='2000-02-29'), 21)
     assert root[''].attrs['last_month'] == [2000, 2]
 
 
@@ -1458,16 +1461,19 @@ def test_finalization_verifies_boundary_and_replaces_only_the_provisional_month(
     assert root[''].attrs['era5_provisional_months']['2000-01-01'] == '2000-04-13'
     with open_dataset(root.store, 'daily') as ds:
         np.testing.assert_allclose(ds.TMP.sel(time='2000-01'), 20, atol=1e-5)
-        np.testing.assert_allclose(ds.PRATE.sel(time='2000-01-31') * 86400, 8)
+        np.testing.assert_allclose(ds.PRATE.sel(time='2000-01-31'), 8)
 
+    derived = root.require_group('derived/heat')
+    derived.attrs.update(depends_on=['daily'], source_changed_from='2000-01-15')
     newly_final = True
     monkeypatch.setattr(era5, 'utc_now', lambda: datetime(2000, 4, 13, tzinfo=UTC))
     era5.download_era5_data(root.store, bbox=bbox)
+    assert root['derived/heat'].attrs['source_changed_from'] == '2000-01-01'
     assert '2000-01-01' not in root[''].attrs['era5_provisional_months']
     with open_dataset(root.store, 'daily') as ds:
         np.testing.assert_allclose(ds.TMP.sel(time='2000-01'), 30, atol=1e-5)
         np.testing.assert_allclose(ds.TMP.sel(time='2000-02-01'), 20, atol=1e-5)
-        np.testing.assert_allclose(ds.PRATE.sel(time='2000-01-31') * 86400, 11)
+        np.testing.assert_allclose(ds.PRATE.sel(time='2000-01-31'), 11)
         assert len(np.unique(ds.time)) == ds.sizes['time']
         assert ds.time[-1] == np.datetime64('2000-04-07')
 

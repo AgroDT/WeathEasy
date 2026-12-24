@@ -21,38 +21,6 @@ if TYPE_CHECKING:
     from datetime import date
 
 
-UNITS = {
-    'TMP': 'degC',
-    'TMIN': 'degC',
-    'TMAX': 'degC',
-    'UGRD': 'm/s',
-    'VGRD': 'm/s',
-    'PRES': 'hPa',
-    'PRATE': 'kg m-2 s-1',
-    'SNOD': 'm',
-    'WEASD': 'kg m-2',
-    'LHTFL': 'W m-2',
-    'SHTFL': 'W m-2',
-    'DSWRF': 'W m-2',
-    'DLWRF': 'W m-2',
-    'PEVPR': 'mm/day',
-    'WIND': 'm/s',
-    'RH': '%',
-    'SPFH': 'kg/kg',
-    'QMIN': 'kg/kg',
-    'QMAX': 'kg/kg',
-    'USWRF': 'W m-2',
-    'ULWRF': 'W m-2',
-}
-UNITS.update(
-    {
-        name: 'degC' if name.startswith('TMP') else 'm3 m-3'
-        for name in const.ERA5_VARS
-        if name.startswith(('TMP_', 'SOILW_'))
-    }
-)
-
-
 def process_day(main: xr.Dataset, boundary: xr.Dataset, day: date) -> xr.Dataset:
     """Reduce one spatial field at a time; memory is independent of month length.
 
@@ -142,6 +110,8 @@ def _shared_daily_values(read, start: np.datetime64) -> dict:  # noqa: ANN001
             'VGRD': v,
             'WIND': np.hypot(u, v),
             'RH': np.clip(100 * ea / np.maximum(es, 1e-8), 0, 100),
+            'DPT': td,
+            'EA': ea / 1000,
             'SPFH': q,
             'QMIN': q,
             'QMAX': q,
@@ -169,23 +139,14 @@ def validate_boundary(main: xr.Dataset, boundary: xr.Dataset) -> None:
 
 
 def _prepare_daily_values(values: dict, day: date, latitudes, longitudes):  # noqa: ANN001
-    fields = {}
-    for name, value in values.items():
-        info = (
-            const.ERA5_VARS[name].info if name in const.ERA5_VARS else const.ERA5_DERIVED_INFO[name]
+    fields = {
+        name: (
+            ('time', 'latitude', 'longitude'),
+            value[np.newaxis],
+            const.daily_attrs('era5', name),
         )
-        attrs = {'units': UNITS[name], 'long_name': info.en}
-        attrs['cell_methods'] = 'time: mean'
-        if name in const.ERA5_VARS:
-            spec = const.ERA5_VARS[name]
-            attrs['cell_methods'] = (
-                'time: sum'
-                if name == 'PEVPR'
-                else f'time: {spec.daily_stat.__name__}'
-                if spec.daily_stat
-                else 'time: mean'
-            )
-        fields[name] = (('time', 'latitude', 'longitude'), value[np.newaxis], attrs)
+        for name, value in values.items()
+    }
     ds = xr.Dataset(
         fields,
         coords={

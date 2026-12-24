@@ -26,6 +26,8 @@ CFS2_REANALYSIS_FIRST_DATE = date(2011, 4, 1)
 CFS2_REANALYSIS_LAST_DATE_OFFSET = timedelta(days=3)
 
 CFS2_FORECAST_DIR = 'forecast'
+# Issue date associated with each published forecast group.
+CFS2_KEY_FORECAST_UPDATED = 'forecast_updated'
 CFS2_FORECAST_DAYS = timedelta(days=180)
 
 
@@ -67,7 +69,7 @@ CFS2_FLX_BANDS = {
         ru='Приближённое суточное потенциальное испарение, мм/сутки',
     )),
     'DLWRF': Cfs2Variable(np.mean, VarInfo(
-        en='Downward Long-Wave Radiaiton Flux, W/m²',
+        en='Downward Long-Wave Radiation Flux, W/m²',
         ru='Нисходящий поток инфракрасного излучения, Вт/м²',
     )),
     'DSWRF': Cfs2Variable(np.mean, VarInfo(
@@ -100,27 +102,27 @@ CFS2_FLX_BANDS = {
     )),
     'SHTFL': Cfs2Variable(np.mean, VarInfo(
         en='Sensible Heat Net Flux, W/m²',
-        ru='Сетевой поток явного тепла, Вт/м²',
+        ru='Поток явного тепла, Вт/м²',
     )),
     'SNOD': Cfs2Variable(np.max, VarInfo(
         en='Snow Depth, m',
         ru='Глубина снежного покрова, м',
     )),
     'SOILW_0-0.1m': Cfs2Variable(np.max, VarInfo(
-        en='Volumetric Soil Moisture Content, m³/m³',
-        ru='Объемное содержание влаги в почве, м³/м³',
+        en='Volumetric Soil Moisture 0–0.1 m, m³/m³',
+        ru='Влажность почвы 0–0.1 м, м³/м³',
     )),
     'SOILW_0.1-0.4m': Cfs2Variable(np.max, VarInfo(
-        en='',
-        ru='',
+        en='Volumetric Soil Moisture 0.1–0.4 m, m³/m³',
+        ru='Влажность почвы 0.1–0.4 м, м³/м³',
     )),
     'SOILW_0.4-1m': Cfs2Variable(np.max, VarInfo(
-        en='',
-        ru='',
+        en='Volumetric Soil Moisture 0.4–1 m, m³/m³',
+        ru='Влажность почвы 0.4–1 м, м³/м³',
     )),
     'SOILW_1-2m': Cfs2Variable(np.max, VarInfo(
-        en='',
-        ru='',
+        en='Volumetric Soil Moisture 1–2 m, m³/m³',
+        ru='Влажность почвы 1–2 м, м³/м³',
     )),
     'SPFH': Cfs2Variable(np.mean, VarInfo(
         en='Specific Humidity, kg/kg',
@@ -139,24 +141,24 @@ CFS2_FLX_BANDS = {
         ru='Температура, °C',
     )),
     'TMP_0m': Cfs2Variable(np.mean, VarInfo(
-        en='Soil temperature, °C',
-        ru='Температура почвы, °C',
+        en='Surface Temperature, °C',
+        ru='Температура поверхности, °C',
     )),
     'TMP_0_0.1m': Cfs2Variable(np.mean, VarInfo(
-        en='',
-        ru='',
+        en='Soil Temperature 0–0.1 m, °C',
+        ru='Температура почвы 0–0.1 м, °C',
     )),
     'TMP_0.1_0.4m': Cfs2Variable(np.mean, VarInfo(
-        en='',
-        ru='',
+        en='Soil Temperature 0.1–0.4 m, °C',
+        ru='Температура почвы 0.1–0.4 м, °C',
     )),
     'TMP_0.4_1m': Cfs2Variable(np.mean, VarInfo(
-        en='',
-        ru='',
+        en='Soil Temperature 0.4–1 m, °C',
+        ru='Температура почвы 0.4–1 м, °C',
     )),
     'TMP_1-2m': Cfs2Variable(np.mean, VarInfo(
-        en='',
-        ru='',
+        en='Soil Temperature 1–2 m, °C',
+        ru='Температура почвы 1–2 м, °C',
     )),
     'UGRD': Cfs2Variable(np.mean, VarInfo(
         en='U-component of Wind, m/s',
@@ -190,7 +192,7 @@ CFS2_PGB_PARAMS = {
 # fmt: off
 CFS2_PGB_BANDS = {
     'RH': Cfs2Variable(np.mean, VarInfo(
-        en='Relative Humidity , %',
+        en='Relative Humidity, %',
         ru='Относительная влажность, %',
     )),
 }
@@ -234,39 +236,39 @@ CMIP6_UNITS = {
 CMIP6_VARS = {
     'hurs': VarInfo(
         en='Near-surface relative humidity, %',
-        ru='',
+        ru='Относительная влажность воздуха у поверхности, %',
     ),
     'huss': VarInfo(
-        en='Mass fraction	Near-surface specific humidity',
-        ru='',
+        en='Near-surface specific humidity, kg/kg',
+        ru='Удельная влажность воздуха у поверхности, кг/кг',
     ),
     'pr': VarInfo(
         en='Daily precipitation, mm/day',
-        ru='',
+        ru='Суточные осадки, мм/сутки',
     ),
     'rlds': VarInfo(
         en='Surface downwelling longwave radiation, W/m²',
-        ru='',
+        ru='Нисходящий поток длинноволнового излучения у поверхности, Вт/м²',
     ),
     'rsds': VarInfo(
         en='Surface downwelling shortwave radiation, W/m²',
-        ru='',
+        ru='Нисходящий поток коротковолнового излучения у поверхности, Вт/м²',
     ),
     'sfcWind': VarInfo(
         en='Daily-mean near-surface wind speed, m/s',
-        ru='',
+        ru='Среднесуточная скорость ветра у поверхности, м/с',
     ),
     'tas': VarInfo(
         en='Daily near-surface air temperature, K',
-        ru='',
+        ru='Среднесуточная температура воздуха у поверхности, К',
     ),
     'tasmin': VarInfo(
         en='Daily minimum near-surface air temperature, K',
-        ru='',
+        ru='Минимальная суточная температура воздуха у поверхности, К',
     ),
     'tasmax': VarInfo(
         en='Daily maximum near-surface air temperature, K',
-        ru='',
+        ru='Максимальная суточная температура воздуха у поверхности, К',
     ),
 }
 
@@ -347,9 +349,9 @@ ERA5_VARS: dict[str, Era5Var] = {
         nc_name='tp',
         accumulated=True,
         daily_stat=None,
-        scale=1000.0 / 86400,
+        scale=1000.0,
         offset=0.0,
-        info=VarInfo(en='Precipitation Rate, kg/m²/s', ru='Интенсивность осадков, кг/м²/с'),
+        info=VarInfo(en='Daily precipitation, mm/day', ru='Суточные осадки, мм/сутки'),
     ),
     'SNOD': Era5Var(
         cds_name='snow_depth',
@@ -518,8 +520,12 @@ ERA5_VARS: dict[str, Era5Var] = {
     ),
 }
 
-# Variables derived from multiple ERA5 inputs (computed in download.py)
+# Variables derived from multiple ERA5 inputs.
 ERA5_DERIVED_INFO: dict[str, VarInfo] = {
+    'DPT': VarInfo(en='Daily mean dew point, degC', ru='Среднесуточная точка росы, °C'),
+    'EA': VarInfo(
+        en='Daily mean vapor pressure, kPa', ru='Среднесуточное давление водяного пара, кПа'
+    ),
     'WIND': VarInfo(
         en='Daily mean wind speed at 10 m, m/s', ru='Средняя скорость ветра на 10 м, м/с'
     ),
@@ -544,5 +550,90 @@ ERA5_DERIVED_INFO: dict[str, VarInfo] = {
 ERA5_ALL_VARS: dict[str, VarInfo] = {
     **{k: v.info for k, v in ERA5_VARS.items()},
     **ERA5_DERIVED_INFO,
-    'PRATE': VarInfo(en='Daily precipitation, mm/day', ru='Суточные осадки, мм/сутки'),
 }
+
+ERA5_UNITS = {
+    'TMP': 'degC',
+    'TMIN': 'degC',
+    'TMAX': 'degC',
+    'UGRD': 'm/s',
+    'VGRD': 'm/s',
+    'PRES': 'hPa',
+    'PRATE': 'mm/day',
+    'SNOD': 'm',
+    'WEASD': 'kg m-2',
+    'LHTFL': 'W m-2',
+    'SHTFL': 'W m-2',
+    'DSWRF': 'W m-2',
+    'DLWRF': 'W m-2',
+    'PEVPR': 'mm/day',
+    'WIND': 'm/s',
+    'RH': '%',
+    'DPT': 'degC',
+    'EA': 'kPa',
+    'SPFH': 'kg/kg',
+    'QMIN': 'kg/kg',
+    'QMAX': 'kg/kg',
+    'USWRF': 'W m-2',
+    'ULWRF': 'W m-2',
+}
+ERA5_UNITS.update(
+    {
+        name: 'degC' if name.startswith('TMP') else 'm3 m-3'
+        for name in ERA5_VARS
+        if name.startswith(('TMP_', 'SOILW_'))
+    }
+)
+
+
+CFS2_EVAPORATION_COMMENT = (
+    'Approximate daily evaporation from the mean of instantaneous '
+    '00/06/12/18 UTC samples; not an exact daily accumulation.'
+)
+_CFS2_DAILY_UNITS = {
+    **CFS2_SOURCE_UNITS,
+    **{name: 'degC' for name, unit in CFS2_SOURCE_UNITS.items() if unit == 'K'},
+    'PEVPR': 'mm/day',
+    'PRATE': 'mm/day',
+    'WIND': 'm/s',
+    'EA': 'kPa',
+    'DPT': 'degC',
+}
+_CFS2_DAILY_INFO = {
+    **{name: spec.info for name, spec in CFS2_BANDS.items()},
+    **{name: ERA5_DERIVED_INFO[name] for name in ('WIND', 'EA', 'DPT')},
+}
+_CMIP6_DAILY_UNITS = {**CMIP6_UNITS, 'pr': 'mm/day'}
+_DAILY_METHODS = {
+    'era5': {
+        **{name: spec.daily_stat for name, spec in ERA5_VARS.items()},
+        'PRATE': np.sum,
+        'PEVPR': np.sum,
+        'QMIN': np.min,
+        'QMAX': np.max,
+    },
+    'cfs2': {name: spec.daily_stat for name, spec in CFS2_BANDS.items()},
+    'cmip6': {'pr': np.sum, 'tasmin': np.min, 'tasmax': np.max},
+}
+_DAILY_FIELDS = {
+    'era5': (ERA5_ALL_VARS, ERA5_UNITS),
+    'cfs2': (_CFS2_DAILY_INFO, _CFS2_DAILY_UNITS),
+    'cmip6': (CMIP6_VARS, _CMIP6_DAILY_UNITS),
+}
+
+
+def daily_attrs(source: str, name: str) -> dict[str, str]:
+    """Return canonical array metadata for a prepared daily weather field."""
+    descriptions, units = _DAILY_FIELDS[source]
+    info = descriptions[name]
+    reducer = _DAILY_METHODS[source].get(name)
+    method = {np.min: 'minimum', np.max: 'maximum', np.sum: 'sum'}.get(reducer, 'mean')
+    attrs = {
+        'units': units[name],
+        'cell_methods': f'time: {method}',
+        'long_name': info.en,
+        'long_name_ru': info.ru,
+    }
+    if source == 'cfs2' and name == 'PEVPR':
+        attrs['comment'] = CFS2_EVAPORATION_COMMENT
+    return attrs

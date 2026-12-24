@@ -16,6 +16,7 @@ from zarr.core.sync import sync
 from zarr.storage import FsspecStore, LocalStore, MemoryStore, StoreLike
 
 from weatheasy.storage import (
+    SCHEMA,
     StorageError,
     _copy_staged,
     delete_group,
@@ -670,7 +671,7 @@ def test_open_dataset_resolves_s3_uri_for_metadata_and_xarray(
         assert group == 'daily'
         return SimpleNamespace(
             attrs={
-                'storage_schema': 'weatheasy-coordinate-v1',
+                'storage_schema': SCHEMA,
                 'write_state': 'complete',
                 'committed_length': 1,
             }
@@ -968,7 +969,7 @@ def test_s3_backup_and_restore_use_server_copy_with_store_prefix(
     from weatheasy import storage
 
     s3fs = pytest.importorskip('s3fs')
-    from weatheasy._cli._storage import Storage
+    from weatheasy.locations import Storage
 
     uri = 's3://weather/nested/daily.zarr/'
     if cli:

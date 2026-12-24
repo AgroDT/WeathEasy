@@ -46,12 +46,17 @@ def prepared_store(source: str) -> tuple[str, RecordingStore, list[str]]:
         + np.arange(2, dtype=np.float32)[None, :, None] * 10
         + np.arange(4, dtype=np.float32)[None, None, :]
     )
-    scale = 21600 if source == 'cfs2' else 86400
     temperature, precipitation = ('tas', 'pr') if source == 'cmip6' else ('TMP', 'PRATE')
     fields = {
         temperature: (('time', 'latitude', 'longitude'), values, {'units': 'degC'}),
-        precipitation: (('time', 'latitude', 'longitude'), values / scale, {'units': 'kg m-2 s-1'}),
+        precipitation: (('time', 'latitude', 'longitude'), values + 50, {'units': 'mm/day'}),
     }
+    if source != 'cmip6':
+        fields['rain_local'] = (
+            ('time', 'latitude', 'longitude'),
+            values + 500,
+            {'units': 'mm/day'},
+        )
     dataset = prepare_dataset(
         xr.Dataset(
             fields,
@@ -70,6 +75,9 @@ def prepared_store(source: str) -> tuple[str, RecordingStore, list[str]]:
         write_batch(
             store, 'forecast/flx', dataset[[temperature, precipitation]].isel(time=slice(1, None))
         )
+        write_batch(
+            store, 'reanalysis/regional/north', dataset[['rain_local']].isel(time=slice(0, 1))
+        )
         set_group_attrs(store, '', updated='2020-03-04')  # Forecast starts March 1.
         zarr.open_group(store, path='reanalysis/pgb', mode='a')
         humidity = dataset[[temperature]].rename({temperature: 'RH'})
@@ -78,12 +86,15 @@ def prepared_store(source: str) -> tuple[str, RecordingStore, list[str]]:
         write_batch(store, 'forecast/pgb', humidity.isel(time=slice(1, None)))
     elif source == 'era5':
         write_batch(store, 'daily', dataset[[temperature, precipitation]])
+        write_batch(store, 'regional/north', dataset[['rain_local']])
     else:
         for variable in fields:
             write_batch(store, variable, dataset[[variable]])
     variables = [precipitation, temperature]
     if source == 'cfs2':
         variables.append('RH')
+    if source != 'cmip6':
+        variables.insert(0, 'rain_local')
     return source, store, variables
 
 
@@ -127,7 +138,7 @@ def make_repository(
 
 
 @pytest.mark.anyio
-async def test_async_sources_preserve_values_dates_and_order(
+async def test_async_sources_preserve_values_dates_order_and_regional_fields(
     prepared_source: tuple[str, RecordingStore, list[str]],
 ):
     pytest.importorskip('fastapi')
@@ -137,7 +148,11 @@ async def test_async_sources_preserve_values_dates_and_order(
     query = make_query(variables)
     actual = await make_repository(source, store).read(query)
     # Independent oracle: north/east cell is row 1, column 3.
-    expected = [[13, np.nan, 113, 213], [13, np.nan, 113, 213]]
+    expected = [[63, np.nan, 163, 263], [13, np.nan, 113, 213]]
+    if source != 'cmip6':
+        expected.insert(
+            0, [513, np.nan, np.nan, np.nan] if source == 'cfs2' else [513, np.nan, 613, 713]
+        )
     if source == 'cfs2':
         expected.append([np.nan, np.nan, 1113, 1213])
     np.testing.assert_allclose(actual, expected, rtol=1e-6)
@@ -215,7 +230,7 @@ async def test_async_point_reads_only_requested_weather_chunks(
     actual = await make_repository(source, store).read(query)
     np.testing.assert_array_equal(actual, [[requested_index * 100 + 13]])
     prefix = f'{group}/{variable}'
-    weather_names = ('TMP', 'PRATE', 'RH', 'tas', 'pr')
+    weather_names = ('TMP', 'PRATE', 'rain_local', 'RH', 'tas', 'pr')
     chunks = [key for key in store.read_keys if any(f'/{name}/c/' in key for name in weather_names)]
     assert chunks == [f'{prefix}/c/1/0/0']
 
@@ -286,3 +301,26 @@ async def test_async_sources_preserve_invalid_date_errors(
         error = ERA5DateRangeError if source == 'era5' else CMIP6DateRangeError
         with pytest.raises(error):
             await repository.read(query)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('issue', ['current', 'stale', 'missing'])
+async def test_cfs2_forecast_field_is_served_only_for_current_issue(issue: str):
+    pytest.importorskip('fastapi')
+    from anyio import to_thread
+
+    source, store, _ = prepared_store('cfs2')
+    if issue != 'missing':
+        with synchronous.open_dataset(store, 'forecast/flx') as forecast:
+            regional = forecast[['PRATE']].rename({'PRATE': 'rain_local'}).load()
+        regional['rain_local'] = regional['rain_local'] * 0 + 900
+        regional.rain_local.attrs['units'] = 'mm/day'
+        write_batch(store, 'forecast/regional/north', prepare_dataset(regional, crs='EPSG:4326'))
+        issued = '2020-03-04' if issue == 'current' else '2020-03-03'
+        set_group_attrs(store, 'forecast/regional/north', forecast_updated=issued)
+    query = make_query(['rain_local'])
+    actual = await make_repository(source, store).read(query)
+    forecast = [900, 900] if issue == 'current' else [np.nan, np.nan]
+    np.testing.assert_allclose(actual, [[513, np.nan, *forecast]], rtol=1e-6)
+    reference = await to_thread.run_sync(lambda: synchronous.get_cfs2_data(store=store, **query))
+    np.testing.assert_allclose(actual, reference, rtol=1e-6)

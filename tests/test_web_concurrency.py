@@ -80,7 +80,7 @@ def test_storage_reads_leave_default_pool_available(
             discovery = executor.submit(client.get, '/variables').result(timeout=3)
             streamed = executor.submit(client.get, '/prepared').result(timeout=3)
             assert discovery.status_code == 200
-            assert variable in discovery.json()[source]
+            assert discovery.json() == {source: {}}
             assert streamed.status_code == 200
             assert streamed.json() == [11]
             assert not pending_read.done()

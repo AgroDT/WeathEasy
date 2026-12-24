@@ -32,32 +32,32 @@ async def get_variables(variables: VariablesDependency) -> mls.Variables:
 
 @cfs2_router.get(
     '/cfs2',
-    response_model=list[mls.CFS2DataItem],
+    response_model=list[mls.DataItem],
     response_model_exclude_unset=True,
 )
 async def get_cfs2_data(
-    query: mls.SFS2Query, settings: SettingsDependency, repository: CFS2RepositoryDependency
+    query: mls.PointQuery, settings: SettingsDependency, repository: CFS2RepositoryDependency
 ) -> StreamingResponse:
     return await ctr.data_response(repository, query, settings)
 
 
 @cmip6_router.get(
     '/cmip6',
-    response_model=list[mls.CMIP6DataItem],
+    response_model=list[mls.DataItem],
     response_model_exclude_unset=True,
 )
 async def get_cmip6_data(
-    query: mls.CMIP6Query, settings: SettingsDependency, repository: CMIP6RepositoryDependency
+    query: mls.PointQuery, settings: SettingsDependency, repository: CMIP6RepositoryDependency
 ) -> StreamingResponse:
     return await ctr.data_response(repository, query, settings)
 
 
 @era5_router.get(
     '/era5',
-    response_model=list[mls.ERA5DataItem],
+    response_model=list[mls.DataItem],
     response_model_exclude_unset=True,
 )
 async def get_era5_data(
-    query: mls.ERA5Query, settings: SettingsDependency, repository: ERA5RepositoryDependency
+    query: mls.PointQuery, settings: SettingsDependency, repository: ERA5RepositoryDependency
 ) -> StreamingResponse:
     return await ctr.data_response(repository, query, settings)

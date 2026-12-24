@@ -25,6 +25,7 @@ from weatheasy.storage import (
     delete_group,
     group_attrs,
     group_exists,
+    invalidate_dependents,
     last_date,
     prepare_dataset,
     recover_group,
@@ -172,6 +173,10 @@ def download_cmip6_data(
                     dataset = read_netcdf(
                         source, units={var: const.CMIP6_UNITS[var]}, crs=const.CMIP6_CRS
                     )
+                    if var == 'pr':
+                        # Integrate the daily mean flux in kg m-2 s-1 over one day.
+                        dataset[var] *= 86_400.0
+                    dataset[var].attrs = const.daily_attrs('cmip6', var)
                     # Normalize provider noon labels to calendar days.
                     dataset = dataset.assign_coords(
                         time=xr.DataArray(
@@ -369,12 +374,28 @@ def _reanalysis_templates(
         if paths:
             for kind in groups:
                 if kind not in templates:
-                    templates[kind] = read_cfs2(paths[0], kind=kind)
+                    sample = read_cfs2(paths[0], kind=kind)
+                    templates[kind] = (
+                        sample.merge(_cfs_agro_samples(sample)) if kind == 'flx' else sample
+                    )
         sample_day += const.ONE_DAY
     if len(templates) < len(groups):
         msg = 'Cannot determine the reanalysis grid without any source files'
         raise ValueError(msg)
     return templates, prefetched
+
+
+def _cfs_agro_samples(frame: xr.Dataset) -> xr.Dataset:
+    """Derive wind and moisture at each source term before daily averaging."""
+    if not {'UGRD', 'VGRD', 'SPFH', 'PRES'}.issubset(frame):
+        return xr.Dataset()
+    wind = np.hypot(frame.UGRD, frame.VGRD)
+    q = frame.SPFH
+    ea = (q * frame.PRES / (0.622 + 0.378 * q)).where((q > 0) & (q < 1))
+    ratio = np.log(ea / 611.21)
+    # Surface pressure approximates pressure at 2 m.
+    dew = 240.97 * ratio / (17.502 - ratio)
+    return xr.Dataset({'WIND': wind, 'EA': ea / 1000, 'DPT': dew})
 
 
 def _cfs2_days(
@@ -459,28 +480,31 @@ def _reduce_cfs2(
     decoded = time.perf_counter()
     bands = const.CFS2_FLX_BANDS if kind == 'flx' else const.CFS2_PGB_BANDS
     if len(paths) < len(const.CFS2_HHS):
-        if fields:
+        if fields and template is None:
             template = fields[0]
         if template is None:
             msg = 'Cannot determine the grid without any source files'
             raise ValueError(msg)
         daily = xr.full_like(template, np.nan)
-        for name, info in bands.items():
-            daily[name].attrs['cell_methods'] = f'time: {info.daily_stat.__name__}'
     else:
         sample = fields[0]
         # Exact spatial alignment; only the sample time axis may differ.
         combined = xr.concat(fields, dim='time', join='exact')
-        data = {}
-        for name, info in bands.items():
-            values = combined[name].to_numpy()
-            data[name] = xr.DataArray(
-                info.daily_stat(values, axis=0),
-                dims=('latitude', 'longitude'),
-                attrs={**sample[name].attrs, 'cell_methods': f'time: {info.daily_stat.__name__}'},
-            )
+        data = {
+            name: (('latitude', 'longitude'), info.daily_stat(combined[name].to_numpy(), axis=0))
+            for name, info in bands.items()
+        }
         daily = xr.Dataset(data, coords={axis: sample[axis] for axis in ('latitude', 'longitude')})
+        if 'PRATE' in daily:
+            # Each rate represents one six-hour interval.
+            daily['PRATE'] *= 21_600.0
+        if kind == 'flx' and product == 'reanalysis':
+            derived = _cfs_agro_samples(combined)
+            if derived:
+                daily = daily.merge(derived.mean('time', skipna=False))
     daily = daily.drop_vars('spatial_ref', errors='ignore')
+    for name, field in daily.data_vars.items():
+        field.attrs = const.daily_attrs('cfs2', str(name))
     if 'time' in daily.dims:
         daily = daily.isel(time=0, drop=True)
     daily = daily.expand_dims(time=[np.datetime64(date_)])
@@ -526,10 +550,20 @@ def _merge_cfs2_forecast(
             _LOG.info('Prepared %s in %.2f s', group, time.monotonic() - started)
 
         started = time.monotonic()
+        previous = group_attrs(store, '').get(const.CFS2_KEY_UPDATED)
         remove_group_attr(store, '', const.CFS2_KEY_UPDATED)
-        delete_group(store, const.CFS2_FORECAST_DIR)
+        first = begin
+        if previous:
+            first = min(
+                first, date.fromisoformat(str(previous)) - const.CFS2_REANALYSIS_LAST_DATE_OFFSET
+            )
+        for group in blocks:
+            invalidate_dependents(store, group, first)
+            delete_group(store, group)
         _LOG.info('Removed previous CFS2 forecast in %.2f s', time.monotonic() - started)
         for group, block in blocks.items():
+            issue = begin + const.CFS2_REANALYSIS_LAST_DATE_OFFSET
+            block[0].attrs[const.CFS2_KEY_FORECAST_UPDATED] = issue.isoformat()
             write_staged(store, group, *block, time_chunk=64)
 
 

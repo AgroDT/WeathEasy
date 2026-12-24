@@ -1,20 +1,15 @@
 from datetime import date
-from enum import Enum
-from typing import Annotated, TypedDict
+from typing import Annotated, ClassVar, TypedDict
 
 from fastapi import Depends, Query
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, ConfigDict, Field
 
-from weatheasy import const
+from weatheasy.error import BaseValueError
 from weatheasy.query import Coords
 
 
-CFS2Var = Enum('CFS2Var', {k: k for k in const.CFS2_BANDS})
-CMIP6Var = Enum('CMIP6Var', {k: k for k in const.CMIP6_VARS})
-ERA5Var = Enum('ERA5Var', {k: k for k in const.ERA5_ALL_VARS})
-
-
 class VarInfo(BaseModel):
+    units: str
     en: str
     ru: str
 
@@ -25,10 +20,13 @@ class Variables(BaseModel):
     era5: dict[str, VarInfo] | None = None
 
 
-class DataQuery(TypedDict):
+class PointLocation(TypedDict):
     coords: Coords
     begin: date
     end: date
+
+
+class DataQuery(PointLocation):
     variables: list[str]
 
 
@@ -48,41 +46,23 @@ async def _query_base(
 _QueryBase = Annotated[dict, Depends(_query_base)]
 
 
-async def _cfs2_query(
+async def _point_query(
     query: _QueryBase,
-    variables: Annotated[set[CFS2Var], Query(alias='var')],
+    variables: Annotated[list[str], Query(alias='var')],
 ):
-    query['variables'] = [v.value for v in variables]
+    if 'date' in variables:
+        msg = 'date is reserved for the observation date'
+        raise BaseValueError(msg)
+    query['variables'] = list(dict.fromkeys(variables))
     return query
 
 
-async def _cmip6_query(
-    query: _QueryBase,
-    variables: Annotated[set[CMIP6Var], Query(alias='var')],
-):
-    query['variables'] = [v.value for v in variables]
-    return query
+PointQuery = Annotated[DataQuery, Depends(_point_query)]
 
 
-async def _era5_query(
-    query: _QueryBase,
-    variables: Annotated[set[ERA5Var], Query(alias='var')],
-):
-    query['variables'] = [v.value for v in variables]
-    return query
+class DataItem(BaseModel):
+    """One day with a nullable numeric value for each requested variable."""
 
-
-def _data_item(name: str, variables: type[Enum]):
-    field_definitions: dict = {k.value: (DecimalField | None, None) for k in variables}
-    field_definitions['date_'] = DateField, ...
-    return create_model(name, **field_definitions)
-
-
-SFS2Query = Annotated[DataQuery, Depends(_cfs2_query)]
-CMIP6Query = Annotated[DataQuery, Depends(_cmip6_query)]
-ERA5Query = Annotated[DataQuery, Depends(_era5_query)]
-DateField = Annotated[date, Field(alias='date')]
-DecimalField = Annotated[float | None, Field()]
-CFS2DataItem = _data_item('CFS2DataItem', CFS2Var)
-CMIP6DataItem = _data_item('CMIP6DataItem', CMIP6Var)
-ERA5DataItem = _data_item('ERA5DataItem', ERA5Var)
+    model_config: ClassVar[ConfigDict] = {'extra': 'allow'}
+    __pydantic_extra__: dict[str, float | None] = Field(init=False)
+    date_: date = Field(alias='date')

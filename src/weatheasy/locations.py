@@ -1,4 +1,4 @@
-"""Resolve command locations while sharing one S3 filesystem."""
+"""Resolve local and remote locations while sharing one S3 filesystem."""
 
 from __future__ import annotations
 
@@ -8,10 +8,12 @@ from fsspec.implementations.asyn_wrapper import AsyncFileSystemWrapper
 
 from weatheasy.file_storage import get_file_store
 from weatheasy.storage import get_store
+from weatheasy.util import get_storage
 
 
 if TYPE_CHECKING:
     from fsspec import AbstractFileSystem
+    from zarr import Group
     from zarr.abc.store import Store
 
     from weatheasy.file_storage import FileStore
@@ -32,3 +34,6 @@ class Storage:
 
     def store(self, uri: str) -> Store:
         return get_store(uri, filesystem=self.async_fs if uri.startswith('s3://') else None)
+
+    def group(self, uri: str) -> Group:
+        return get_storage(uri, filesystem=self.async_fs if uri.startswith('s3://') else None)

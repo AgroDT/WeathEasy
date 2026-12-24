@@ -1,19 +1,22 @@
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import date
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 from anyio import CapacityLimiter, fail_after
 
 from .reader import PointReader, PointSelection
 from weatheasy import const
-from weatheasy.error import CFS2Error, CMIP6DateRangeError, ERA5DateRangeError, S3ImportError
-from weatheasy.query import check_date_range, daily_precipitation
+from weatheasy.catalog import Catalog, UnknownVariableError, catalog_async
+from weatheasy.error import (
+    CMIP6DateRangeError,
+    ERA5DateRangeError,
+    S3ImportError,
+)
+from weatheasy.query import check_date_range
 from weatheasy.storage import get_store
 from weatheasy.web.config import DEFAULT_STORAGE_OPERATION_TIMEOUT, DEFAULT_STORAGE_READ_TIMEOUT
 
@@ -46,8 +49,6 @@ class ReadPlan:
 
     variables: list[str]
     regions: list[ReadRegion]
-    precipitation: str = 'PRATE'
-    precipitation_factor: int = 86400
 
     async def read(self, first: date, last: date, /) -> NDArray[np.float32]:
         result = np.full((len(self.variables), (last - first).days + 1), np.nan, np.float32)
@@ -58,9 +59,7 @@ class ReadPlan:
             values = await region.selection.read(begin, end)
             offset = (begin - first).days
             result[region.rows, offset : offset + values.shape[1]] = values
-        return daily_precipitation(
-            result, self.variables, self.precipitation, self.precipitation_factor
-        )
+        return result
 
 
 class RepositoryFactory:
@@ -100,10 +99,12 @@ class RepositoryFactory:
         return self.filesystem
 
 
-class WeatherRepository(ABC):
+class WeatherRepository:
     """Read a ready store with the application's shared storage read budget."""
 
     __slots__ = ('_reader', 'read_limiter', 'read_timeout')
+
+    source: ClassVar[str]
 
     def __init__(
         self,
@@ -151,89 +152,63 @@ class WeatherRepository(ABC):
                 raise StorageReadTimeoutError
             yield values
 
-    @abstractmethod
-    async def _prepare(self, query: DataQuery, /) -> ReadPlan:
-        """Validate the query and load metadata under the shared read budget."""
-
-
-class Era5Repository(WeatherRepository):
-    """Read prepared ERA5 weather data."""
-
-    __slots__ = ()
+    async def catalog(self) -> Catalog | None:
+        """Fetch current metadata, allowing a store to be published after startup."""
+        try:
+            return await self._reader.wait(catalog_async(self._reader.store, self.source))
+        except FileNotFoundError:
+            return None
 
     async def _prepare(self, query: DataQuery, /) -> ReadPlan:
+        """Resolve the request once, retaining only the selected point and arrays."""
         begin, end = query['begin'], query['end']
-        coords, variables = query['coords'], query['variables']
+        variables = query['variables']
+        if self.source == 'cmip6':
+            first, last = date(const.CMIP6_FIRST_YEAR, 1, 1), date(const.CMIP6_LAST_YEAR, 12, 31)
+            for value in (begin, end):
+                if not first <= value <= last:
+                    raise CMIP6DateRangeError(value, first, last)
+
+        snapshot = await self.catalog()
+        if snapshot is None:
+            msg = f'Unknown {self.source} variable: {variables[0]}'
+            raise UnknownVariableError(msg)
+        resolved = snapshot.resolve(variables, begin, end)
         reader = self._reader
-        daily = await reader.group('daily')
-        times = await reader.times(daily)
-        first, last = (
-            date.fromisoformat(str(value.astype('datetime64[D]'))) for value in times[[0, -1]]
-        )
-        for value in (begin, end):
-            if not first <= value <= last:
-                raise ERA5DateRangeError(value, first, last)
-        selection = await reader.prepare(daily, coords, variables, times=times)
-        regions = [ReadRegion(selection, list(range(len(variables))), begin, end)]
+        daily = times = None
+        if self.source == 'era5':
+            daily = await reader.group('daily')
+            times = await reader.times(daily)
+            first, last = (
+                date.fromisoformat(str(value.astype('datetime64[D]'))) for value in times[[0, -1]]
+            )
+            for value in (begin, end):
+                if not first <= value <= last:
+                    raise ERA5DateRangeError(value, first, last)
+
+        regions = []
+        for region in resolved:
+            if daily is not None and region.group == 'daily':
+                group = daily
+            else:
+                group = await reader.group(region.group)
+            selection = await reader.prepare(
+                group, query['coords'], region.variables, times=times if group is daily else None
+            )
+            regions.append(ReadRegion(selection, region.rows, region.first, region.last))
         return ReadPlan(variables, regions)
 
 
-class Cmip6Repository(WeatherRepository):
-    """Read prepared CMIP6 weather data."""
-
+class Era5Repository(WeatherRepository):
     __slots__ = ()
+    source = 'era5'
 
-    async def _prepare(self, query: DataQuery, /) -> ReadPlan:
-        begin, end = query['begin'], query['end']
-        coords, variables = query['coords'], query['variables']
-        first, last = date(const.CMIP6_FIRST_YEAR, 1, 1), date(const.CMIP6_LAST_YEAR, 12, 31)
-        for value in (begin, end):
-            if not first <= value <= last:
-                raise CMIP6DateRangeError(value, first, last)
-        reader = self._reader
-        regions = []
-        for row, name in enumerate(variables):
-            group = await reader.group(name)
-            selection = await reader.prepare(group, coords, [name])
-            regions.append(ReadRegion(selection, [row], begin, end))
-        return ReadPlan(variables, regions, precipitation='pr')
+
+class Cmip6Repository(WeatherRepository):
+    __slots__ = ()
+    source = 'cmip6'
 
 
 class Cfs2Repository(WeatherRepository):
-    """Read prepared CFS2 weather data."""
-
     __slots__ = ()
-
-    async def _prepare(self, query: DataQuery, /) -> ReadPlan:
-        begin, end = query['begin'], query['end']
-        coords, variables = query['coords'], query['variables']
-        reader = self._reader
-        root = await reader.group()
-        try:
-            updated = root.attrs[const.CFS2_KEY_UPDATED]
-        except KeyError as exc:
-            raise CFS2Error from exc
-        boundary = date.fromisoformat(str(updated)) - const.CFS2_REANALYSIS_LAST_DATE_OFFSET
-        regions = []
-        for kind, first, last in (
-            ('reanalysis', begin, min(end, boundary - const.ONE_DAY)),
-            ('forecast', max(begin, boundary), end),
-        ):
-            if first > last:
-                continue
-            for grid, bands in (('flx', const.CFS2_FLX_BANDS), ('pgb', const.CFS2_PGB_BANDS)):
-                selected = [name for name in variables if name in bands]
-                if not selected:
-                    continue
-                group = await reader.group(f'{kind}/{grid}')
-                if kind == 'reanalysis' and not group.attrs:
-                    # Only empty loader-created groups mean absent reanalysis.
-                    with fail_after(reader.operation_timeout):
-                        async with aclosing(group.members()) as members:
-                            if await anext(members, None) is None:
-                                continue
-                selection = await reader.prepare(group, coords, selected)
-                regions.append(
-                    ReadRegion(selection, [variables.index(name) for name in selected], first, last)
-                )
-        return ReadPlan(variables, regions, precipitation_factor=21600)
+    source = 'cfs2'

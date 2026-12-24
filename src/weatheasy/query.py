@@ -9,8 +9,8 @@ import numpy as np
 from rasterio.coords import BoundingBox
 
 from weatheasy import const
+from weatheasy.catalog import catalog
 from weatheasy.error import (
-    CFS2Error,
     CMIP6DateRangeError,
     CoordsError,
     DateRangeError,
@@ -18,9 +18,7 @@ from weatheasy.error import (
 )
 from weatheasy.storage import (
     StorageError,
-    group_attrs,
     open_dataset,
-    pristine_group,
     select_point,
 )
 
@@ -31,10 +29,30 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
     from zarr.abc.store import Store
 
+    from weatheasy.catalog import Catalog, Region
+
 
 class Coords(NamedTuple):
     latitude: float
     longitude: float
+
+
+def _query(
+    store: Store,
+    snapshot: Catalog,
+    *,
+    begin: date,
+    end: date,
+    coords: Coords,
+    variables: Sequence[str],
+) -> NDArray[np.float32]:
+    regions = snapshot.resolve(variables, begin, end)
+    result = np.full((len(variables), (end - begin).days + 1), np.nan, np.float32)
+    for region in regions:
+        values = _read_point(store, region, coords)
+        offset = (region.first - begin).days
+        result[region.rows, offset : offset + values.shape[1]] = values
+    return result
 
 
 def get_cfs2_data(
@@ -45,35 +63,11 @@ def get_cfs2_data(
     coords: Coords,
     variables: Sequence[str],
 ) -> NDArray[np.float32]:
-    """Read prepared daily fields; PRATE is returned in mm/day."""
+    """Read daily CFSv2 fields across the reanalysis and forecast boundary."""
     check_date_range(begin, end)
-    try:
-        updated = group_attrs(store, '')[const.CFS2_KEY_UPDATED]
-    except KeyError as err:
-        raise CFS2Error from err
-    boundary = date.fromisoformat(str(updated)) - const.CFS2_REANALYSIS_LAST_DATE_OFFSET
-    result = np.full((len(variables), (end - begin).days + 1), np.nan, np.float32)
-    for kind, first, last in (
-        ('reanalysis', begin, min(end, boundary - const.ONE_DAY)),
-        ('forecast', max(begin, boundary), end),
-    ):
-        if first > last:
-            continue
-        for grid, bands in (('flx', const.CFS2_FLX_BANDS), ('pgb', const.CFS2_PGB_BANDS)):
-            selected = [var for var in variables if var in bands]
-            if not selected:
-                continue
-            path = f'{kind}/{grid}'
-            # The loader creates empty groups before trying source files.
-            # Only pristine groups mean no data; incomplete/corrupt stores
-            # must still fail validation in open_dataset.
-            if kind == 'reanalysis' and pristine_group(store, path):
-                continue
-            values = _read_point(store, path, first, last, coords, selected)
-            offset = (first - begin).days
-            for index, variable in enumerate(selected):
-                result[variables.index(variable), offset : offset + values.shape[1]] = values[index]
-    return daily_precipitation(result, variables, 'PRATE', 21600)
+    return _query(
+        store, catalog(store, 'cfs2'), begin=begin, end=end, coords=coords, variables=variables
+    )
 
 
 def get_cmip6_data(
@@ -91,10 +85,9 @@ def get_cmip6_data(
     for value in (begin, end):
         if not first <= value <= last:
             raise CMIP6DateRangeError(value, first, last)
-    result = np.stack(
-        [_read_point(store, variable, begin, end, coords, [variable])[0] for variable in variables]
+    return _query(
+        store, catalog(store, 'cmip6'), begin=begin, end=end, coords=coords, variables=variables
     )
-    return daily_precipitation(result, variables, 'pr', 86400)
 
 
 def get_era5_data(
@@ -105,7 +98,28 @@ def get_era5_data(
     coords: Coords,
     variables: Sequence[str],
 ) -> NDArray[np.float32]:
-    """Read completed ERA5 months; PRATE is returned in mm/day."""
+    """Read completed ERA5 months; precipitation is returned in mm/day."""
+    check_date_range(begin, end)
+    return read_era5_point(
+        store=store,
+        snapshot=catalog(store, 'era5'),
+        begin=begin,
+        end=end,
+        coords=coords,
+        variables=variables,
+    )
+
+
+def read_era5_point(
+    *,
+    store: Store,
+    snapshot: Catalog,
+    begin: date,
+    end: date,
+    coords: Coords,
+    variables: Sequence[str],
+) -> NDArray[np.float32]:
+    """Read an ERA5 selection using the same metadata snapshot as input validation."""
     # Load the preparation module only when ERA5 data is requested.
     from weatheasy.era5 import available_period  # noqa: PLC0415
 
@@ -114,30 +128,14 @@ def get_era5_data(
     for value in (begin, end):
         if not first <= value <= last:
             raise ERA5DateRangeError(value, first, last)
-    result = _read_point(store, 'daily', begin, end, coords, variables)
-    return daily_precipitation(result, variables, 'PRATE', 86400)
+    return _query(store, snapshot, begin=begin, end=end, coords=coords, variables=variables)
 
 
-def daily_precipitation(
-    result: NDArray[np.float32], variables: Sequence[str], name: str, factor: int
-) -> NDArray[np.float32]:
-    # CFS2 stores the sum of four six-hour rates; ERA5/CMIP6 store a daily rate.
-    for index, variable in enumerate(variables):
-        if variable == name:
-            result[index] *= factor
-    return result
-
-
-def _read_point(  # noqa: PLR0917
-    store: Store,
-    group: str,
-    begin: date,
-    end: date,
-    coords: Coords,
-    variables: Sequence[str],
-):
-    dates = np.arange(np.datetime64(begin), np.datetime64(end) + np.timedelta64(1, 'D'))
-    with open_dataset(store, group) as dataset:
+def _read_point(store: Store, region: Region, coords: Coords) -> NDArray[np.float32]:
+    dates = np.arange(
+        np.datetime64(region.first), np.datetime64(region.last) + np.timedelta64(1, 'D')
+    )
+    with open_dataset(store, region.group) as dataset:
         try:
             point = select_point(dataset, latitude=coords.latitude, longitude=coords.longitude)
         except StorageError as err:
@@ -148,14 +146,9 @@ def _read_point(  # noqa: PLR0917
                 float(dataset.latitude.max()),
             )
             raise CoordsError(coords, bbox) from err
-        return (
-            point[variables]
-            .reindex(time=dates)
-            .to_array()
-            .transpose('variable', 'time')
-            .to_numpy()
-            .astype(np.float32)
-        )
+        # Several input roles may select the same published array.
+        selected = point[list(dict.fromkeys(region.variables))].reindex(time=dates).load()
+        return np.stack([selected[name].to_numpy() for name in region.variables]).astype(np.float32)
 
 
 def check_date_range(first: date, last: date) -> None:

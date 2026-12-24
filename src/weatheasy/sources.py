@@ -229,10 +229,7 @@ def _read_cfs2(
             units = 'mm/day'
         values.attrs = {'units': units}
         if name == 'PEVPR':
-            values.attrs['comment'] = (
-                'Approximate daily evaporation from the mean of instantaneous '
-                '00/06/12/18 UTC samples; not an exact daily accumulation.'
-            )
+            values.attrs['comment'] = const.CFS2_EVAPORATION_COMMENT
         field[name] = values
         fields.append(field)
     # Check exact alignment first, then normalize axes and construct the CRS once per file.

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from typing import Any
 
@@ -5,7 +6,15 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from weatheasy.storage import get_store, prepare_dataset, set_group_attrs, write_batch
+from weatheasy.storage import (
+    delete_group,
+    get_store,
+    prepare_dataset,
+    remove_group_attr,
+    replace_blocks,
+    set_group_attrs,
+    write_batch,
+)
 
 
 def configured_api(sources: dict):
@@ -49,9 +58,7 @@ def test_era5_only_discovery_and_disabled_sources_open_only_enabled_store(
         monkeypatch.setattr(repository, 'get_store', reject_store)
         variables = client.get('/variables')
         assert variables.status_code == 200
-        assert set(variables.json()) == {'era5'}
-        assert variables.json()['era5']['TMP']['en'] == 'Temperature, °C'
-        assert 'WIND' in variables.json()['era5']
+        assert variables.json() == {'era5': {}}
         for source, variable in [('cfs2', 'TMP'), ('cmip6', 'tas')]:
             missing_query = client.get(f'/{source}')
             assert missing_query.status_code == 404
@@ -117,6 +124,15 @@ def test_http_sources_read_independent_stores(tmp_path: Path):
         assert response.status_code == 200, response.text
         assert response.json() == [{variable: expected, 'date': '2020-03-01'}]
 
+    # The downloader withdraws the issue marker while replacing both grids.
+    remove_group_attr(get_store(tmp_path / 'cfs2.zarr'), '', 'updated')
+    unavailable = request(
+        app,
+        '/cfs2',
+        params={'lat': 55, 'lon': 37, 'begin': '2020-03-01', 'end': '2020-03-01', 'var': 'TMP'},
+    )
+    assert unavailable.status_code == 503
+
 
 def test_source_environment_configuration_is_optional_and_lazy(monkeypatch: pytest.MonkeyPatch):
     pytest.importorskip('fastapi')
@@ -139,28 +155,28 @@ def test_source_environment_configuration_is_optional_and_lazy(monkeypatch: pyte
 
 
 @pytest.mark.parametrize('enabled', [[], ['era5'], ['cfs2'], ['cmip6'], ['era5', 'cmip6']])
-def test_only_configured_routes_and_schemas_are_registered(enabled: list[str]):
-    app = configured_api({source: {'store': f'./{source}.zarr'} for source in enabled})
+def test_only_configured_routes_and_schemas_are_registered(enabled: list[str], tmp_path: Path):
+    app = configured_api(
+        {source: {'store': str(tmp_path / f'{source}.zarr')} for source in enabled}
+    )
     # Schema generation must work before lifespan starts.
     schema = app.openapi()
     expected_paths = {'/variables', '/startupz', '/readyz', '/livez'}
     expected_paths.update(f'/{source}' for source in enabled)
     assert set(schema['paths']) == expected_paths
-    for source, model in [
-        ('era5', 'ERA5DataItem'),
-        ('cfs2', 'CFS2DataItem'),
-        ('cmip6', 'CMIP6DataItem'),
-    ]:
-        assert (model in schema['components']['schemas']) == (source in enabled)
+    if enabled:
+        row = schema['components']['schemas']['DataItem']
+        assert row['required'] == ['date']
+        assert {item['type'] for item in row['additionalProperties']['anyOf']} == {'number', 'null'}
     assert set(request(app, '/variables').json()) == set(enabled)
 
 
-def test_applications_keep_routes_and_lifespan_state_independent():
+def test_applications_keep_routes_and_lifespan_state_independent(tmp_path: Path):
     pytest.importorskip('fastapi')
     from starlette.testclient import TestClient
 
-    era5_app = configured_api({'era5': {'store': './era5.zarr'}})
-    cmip6_app = configured_api({'cmip6': {'store': './cmip6.zarr'}})
+    era5_app = configured_api({'era5': {'store': str(tmp_path / 'era5.zarr')}})
+    cmip6_app = configured_api({'cmip6': {'store': str(tmp_path / 'cmip6.zarr')}})
     with TestClient(era5_app) as era5, TestClient(cmip6_app) as cmip6:
         assert set(era5.get('/variables').json()) == {'era5'}
         assert set(cmip6.get('/variables').json()) == {'cmip6'}
@@ -169,27 +185,91 @@ def test_applications_keep_routes_and_lifespan_state_independent():
         assert set(era5.get('/variables').json()) == {'era5'}
 
 
-def test_variables_are_prepared_once_during_lifespan(monkeypatch: pytest.MonkeyPatch):
+def test_discovery_and_query_follow_publication_repair_and_rebuild(tmp_path: Path):
     pytest.importorskip('fastapi')
     from starlette.testclient import TestClient
 
-    from weatheasy.web import state
-
-    validate_variables = state.Variables.model_validate
-    calls = 0
-
-    def track_validation(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return validate_variables(*args, **kwargs)
-
-    monkeypatch.setattr(state.Variables, 'model_validate', track_validation)
-    app = configured_api({'era5': {'store': './era5.zarr'}})
-    assert calls == 0
+    path = tmp_path / 'era5.zarr'
+    app = configured_api({'era5': {'store': str(path)}})
+    store = get_store(path)
+    name = 'индекс "A"'
+    params = {'lat': 55, 'lon': 37, 'begin': '2020-03-01', 'end': '2020-03-01', 'var': name}
+    daily = prepare_dataset(
+        xr.Dataset(
+            {
+                'TMP': (
+                    ('time', 'latitude', 'longitude'),
+                    np.full((1, 2, 2), 11, np.float32),
+                    {'units': 'degC'},
+                )
+            },
+            coords={
+                'time': [np.datetime64('2020-03-01')],
+                'latitude': [55, 56],
+                'longitude': [37, 38],
+            },
+        ),
+        crs='EPSG:4326',
+    )
+    regional = daily.copy(deep=True).rename(TMP=name)
+    regional.attrs['depends_on'] = ['daily']
+    regional[name][:] = 17
+    regional[name].attrs.update(long_name='Heat index', long_name_ru='Индекс жары')
     with TestClient(app) as client:
-        assert calls == 1
-        for _ in range(2):
-            response = client.get('/variables')
-            assert response.status_code == 200
-            assert response.json()['era5']['TMP']['en'] == 'Temperature, °C'
-        assert calls == 1
+        assert client.get('/variables').json() == {'era5': {}}
+        assert client.get('/era5', params=params).status_code == 422
+        write_batch(store, 'daily', daily)
+        assert set(client.get('/variables').json()['era5']) == {'TMP'}
+        assert client.get('/era5', params=params).status_code == 422
+        write_batch(store, 'region/north', regional)
+        assert client.get('/variables').json()['era5'][name] == {
+            'units': 'degC',
+            'en': 'Heat index',
+            'ru': 'Индекс жары',
+        }
+        result = client.get('/era5', params={**params, 'var': [name, 'TMP', name]})
+        assert json.loads(result.content, object_pairs_hook=list) == [
+            [(name, 17), ('TMP', 11), ('date', '2020-03-01')]
+        ]
+
+        daily.TMP[:] = 15
+        replace_blocks(store, 'daily', [daily], work_dir=tmp_path)
+        assert set(client.get('/variables').json()['era5']) == {'TMP'}
+        assert client.get('/era5', params=params).status_code == 503
+        delete_group(store, 'region/north')
+        regional[name][:] = 21
+        write_batch(store, 'region/north', regional)
+        assert name in client.get('/variables').json()['era5']
+        assert client.get('/era5', params=params).json() == [{name: 21, 'date': '2020-03-01'}]
+
+
+def test_query_rejects_reserved_date_and_group_paths(tmp_path: Path):
+    pytest.importorskip('fastapi')
+    from starlette.testclient import TestClient
+
+    app = configured_api({'cmip6': {'store': str(tmp_path)}})
+    dims = ('time', 'latitude', 'longitude')
+    dataset = prepare_dataset(
+        xr.Dataset(
+            {
+                key: (dims, np.full((1, 2, 2), 1, np.float32), {'units': 'K'})
+                for key in ('date', 'heat')
+            },
+            coords={
+                'time': [np.datetime64('2020-03-01')],
+                'latitude': [55, 56],
+                'longitude': [37, 38],
+            },
+        ),
+        crs='EPSG:4326',
+    )
+    write_batch(get_store(tmp_path), 'region/north', dataset)
+    params = {'lat': 55, 'lon': 37, 'begin': '2020-03-01', 'end': '2020-03-01'}
+    with TestClient(app) as client:
+        assert set(client.get('/variables').json()['cmip6']) == {'heat'}
+        for name in ('date', 'region/north', 'region/north/heat', 'tas'):
+            result = client.get('/cmip6', params={**params, 'var': name})
+            assert result.status_code == 422
+        assert client.get('/cmip6', params={**params, 'var': 'heat'}).json() == [
+            {'heat': 1, 'date': '2020-03-01'}
+        ]

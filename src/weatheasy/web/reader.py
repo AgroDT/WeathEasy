@@ -12,7 +12,7 @@ from xarray.coding.times import decode_cf_datetime
 from zarr.api.asynchronous import open_group
 
 from weatheasy.error import CoordsError
-from weatheasy.storage import DIMS, SCHEMA, StorageError, point_indices
+from weatheasy.storage import DIMS, StorageError, is_published, point_indices
 
 
 if TYPE_CHECKING:
@@ -44,10 +44,7 @@ class PointReader:
         )
 
     async def times(self, group: AsyncGroup) -> NDArray[np.datetime64]:
-        if (
-            group.attrs.get('storage_schema') != SCHEMA
-            or group.attrs.get('write_state') != 'complete'
-        ):
+        if not is_published(group.attrs):
             msg = 'Group has no completed coordinate-aware dataset'
             raise StorageError(msg)
         array = await self.wait(group.get_array('time'))
@@ -110,11 +107,14 @@ class PointSelection:
     arrays: list[AsyncArray]
 
     async def read(self, first: date, last: date) -> NDArray[np.float32]:
+        return await self._read(first, last, np.float32)
+
+    async def _read[T: np.floating](self, first: date, last: date, dtype: type[T]) -> NDArray[T]:
         dates = np.arange(np.datetime64(first), np.datetime64(last) + np.timedelta64(1, 'D'))
         indices = np.searchsorted(self.times, dates)
         matched = indices < len(self.times)
         matched[matched] &= self.times[indices[matched]] == dates[matched]
-        result = np.full((len(self.arrays), len(dates)), np.nan, np.float32)
+        result = np.full((len(self.arrays), len(dates)), np.nan, dtype)
         if matched.any():
             for row, array in enumerate(self.arrays):
                 values = await self.reader.wait(
@@ -122,5 +122,10 @@ class PointSelection:
                         (indices[matched], self.latitude, self.longitude)
                     )
                 )
-                result[row, matched] = np.asarray(values, dtype=np.float32)
+                result[row, matched] = np.asarray(values, dtype=dtype)
         return result
+
+    async def read_named(self, first: date, last: date) -> dict[str, np.ndarray]:
+        """Key summary series by the underlying weather variable."""
+        values = await self._read(first, last, np.float64)
+        return {array.basename: values[index] for index, array in enumerate(self.arrays)}
