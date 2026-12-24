@@ -1,0 +1,254 @@
+from __future__ import annotations
+
+import subprocess
+import sys
+from typing import TYPE_CHECKING
+
+import pytest
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from fsspec.implementations.memory import MemoryFileSystem
+
+
+def write_temperature(tmp_path: Path, group: str, variable: str, units: str, temperature: float):
+    import numpy as np
+    import xarray as xr
+
+    from weatheasy.storage import get_store, prepare_dataset, set_group_attrs, write_batch
+
+    store = tmp_path / 'weather.zarr'
+    if group == 'reanalysis/flx':
+        set_group_attrs(get_store(store), '', updated='2000-01-05')
+    write_batch(
+        get_store(store),
+        group,
+        prepare_dataset(
+            xr.Dataset(
+                {
+                    variable: (
+                        ('time', 'latitude', 'longitude'),
+                        temperature + np.array([[[0.0, 1.0], [2.0, 3.0]]]),
+                        {'units': units},
+                    )
+                },
+                coords={
+                    'time': [np.datetime64('2000-01-01')],
+                    'latitude': [55.0, 56.0],
+                    'longitude': [37.0, 38.0],
+                },
+            ),
+            crs='EPSG:4326',
+        ),
+    )
+    return store
+
+
+# Help must be available even when all command dependencies are unavailable.
+@pytest.mark.parametrize(
+    'arguments',
+    [
+        ['--help'],
+        ['--version'],
+        ['list-vars', '--help'],
+    ],
+    ids=['help', 'version', 'command-help'],
+)
+def test_cli_metadata_does_not_import_command_dependencies(arguments: list[str]):
+    script = """
+import importlib.abc
+import runpy
+import sys
+class Guard(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        packages = {'pandas', 'xarray', 'rioxarray', 'rasterio', 'zarr',
+                    'fsspec', 's3fs', 'cdsapi', 'cfgrib', 'eccodes',
+                    'fastapi', 'uvicorn'}
+        modules = ('weatheasy.download', 'weatheasy.era5', 'weatheasy.query')
+        if fullname.split('.')[0] in packages or fullname.startswith(modules):
+            raise AssertionError('Unexpected command dependency: ' + fullname)
+sys.meta_path.insert(0, Guard())
+sys.argv = ['weatheasy', *sys.argv[1:]]
+runpy.run_module('weatheasy', run_name='__main__')
+"""
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, '-c', script, *arguments], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ('source', 'group', 'variable', 'units', 'temperature'),
+    [
+        ('cmip6', 'tas', 'tas', 'K', 280.25),
+        ('cfs2', 'reanalysis/flx', 'TMP', 'degC', 7.25),
+        ('era5', 'daily', 'TMP', 'degC', 7.25),
+    ],
+)
+def test_query_local_store_without_optional_imports(
+    tmp_path: Path, source: str, group: str, variable: str, units: str, *, temperature: float
+):
+    store = write_temperature(tmp_path, group, variable, units, temperature)
+    script = """
+import importlib.abc
+import sys
+class Guard(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        packages = {'s3fs', 'cdsapi', 'cfgrib', 'eccodes', 'fastapi', 'uvicorn'}
+        if fullname.split('.')[0] in packages or fullname.startswith('weatheasy.download'):
+            raise AssertionError('Unexpected command dependency: ' + fullname)
+sys.meta_path.insert(0, Guard())
+from weatheasy._cli import main
+main(sys.argv[1:])
+print('stdout-still-open')
+"""
+    result = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            '-c',
+            script,
+            'query',
+            source,
+            '--store',
+            str(store),
+            '2000-01-01',
+            '2000-01-01',
+            '55',
+            '37',
+            variable,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f'DATE,{variable}\n2000-01-01,{temperature}\nstdout-still-open\n'
+
+
+def test_query_s3_result_reuses_store_filesystem(
+    memory_fs: MemoryFileSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from weatheasy import locations
+    from weatheasy._cli import main
+    from weatheasy.file_storage import FileStore, get_file_store
+    from weatheasy.storage import get_store
+
+    weather = get_store(write_temperature(tmp_path, 'tas', 'tas', 'K', 280.25))
+    resolved = []
+
+    def files(uri, *, filesystem=None):  # noqa: ANN001
+        resolved.append((uri, filesystem))
+        return FileStore(memory_fs, uri[5:]) if uri.startswith('s3://') else get_file_store(uri)
+
+    opened = []
+
+    def store(uri, *, filesystem=None):  # noqa: ANN001
+        assert uri == 's3://weather/prepared'
+        assert filesystem is not None
+        assert filesystem.sync_fs is memory_fs
+        opened.append(uri)
+        return weather
+
+    monkeypatch.setattr(locations, 'get_file_store', files)
+    monkeypatch.setattr(locations, 'get_store', store)
+    main(
+        [
+            'query',
+            'cmip6',
+            '--store',
+            's3://weather/prepared',
+            '-o',
+            's3://results/query.csv',
+            '2000-01-01',
+            '2000-01-01',
+            '55',
+            '37',
+            'tas',
+        ],
+        configure_logging=False,
+    )
+    assert opened == ['s3://weather/prepared']
+    assert resolved == [('s3://weather/prepared', None), ('s3://results/query.csv', memory_fs)]
+    assert memory_fs.cat('results/query.csv') == b'DATE,tas\n2000-01-01,280.25\n'
+
+
+@pytest.mark.parametrize('source', ['cfs2', 'cmip6'])
+def test_download_dispatches_prepared_store_and_local_workdir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+):
+    from zarr.storage import LocalStore
+
+    from weatheasy import download
+    from weatheasy._cli import main
+
+    calls = []
+
+    def record(store, download_dir, **kwargs):  # noqa: ANN001
+        assert isinstance(store, LocalStore)
+        expected = {'work_dir': tmp_path / 'work', 'work_max_age_days': 3, 'proxy': None}
+        if source == 'cfs2':
+            expected['reanalysis_recheck_days'] = 30
+        assert kwargs == expected
+        calls.append((store.root, download_dir.root))
+
+    monkeypatch.setattr(download, f'download_{source}_data', record)
+    # Handler imports occur during this command, avoiding dependency imports during help.
+    main(
+        [
+            'download',
+            source,
+            '--store',
+            str(tmp_path / 'weather'),
+            '--download-cache',
+            str(tmp_path / 'downloads'),
+            '--work-dir',
+            str(tmp_path / 'work'),
+            '--work-max-age-days',
+            '3',
+        ],
+        configure_logging=False,
+    )
+    assert calls == [(tmp_path / 'weather', str(tmp_path / 'downloads'))]
+
+
+@pytest.mark.parametrize('source', ['cfs2', 'cmip6', 'era5'])
+def test_download_cli_preserves_s3_cache_uri(
+    memory_fs: MemoryFileSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+):
+    from weatheasy import download, era5, locations
+    from weatheasy._cli import main
+    from weatheasy.file_storage import FileStore
+
+    resolved = []
+
+    def files(uri: str, *, filesystem=None):  # noqa: ANN001
+        resolved.append(uri)
+        assert filesystem is None or filesystem is memory_fs
+        return FileStore(memory_fs, uri.removeprefix('s3://'))
+
+    calls = []
+
+    def prepare(_store, cache, **_kwargs):  # noqa: ANN001
+        calls.append(cache)
+
+    monkeypatch.setattr(locations, 'get_file_store', files)
+    monkeypatch.setattr(era5 if source == 'era5' else download, f'download_{source}_data', prepare)
+    main(
+        [
+            'download',
+            source,
+            '--store',
+            str(tmp_path / 'prepared'),
+            '--download-cache',
+            's3://weather/raw',
+        ],
+        configure_logging=False,
+    )
+    assert resolved == ['s3://weather/raw', 's3://weather/raw']
+    assert len(calls) == 1
+    assert calls[0].root == 'weather/raw'
+    assert calls[0].fs is memory_fs
