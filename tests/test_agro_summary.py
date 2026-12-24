@@ -46,7 +46,7 @@ def create_era5_path(tmp_path: Path, daily: xr.Dataset):
     store = get_store(path)
     write_batch(store, 'daily', daily)
     # The query point falls in the opposite corner of the local grid.
-    local = daily.assign_coords(latitude=[55.0, 56.0], longitude=[37.0, 38.0])
+    local = daily.copy(deep=True).assign_coords(latitude=[55.0, 56.0], longitude=[37.0, 38.0])
     local = local.rename(TMP='air_local', PRATE='rain_local')
     local.air_local.values[:, 0, 0] = [10.0000001, 15.0000001, 20.0000001]
     local.rain_local.values[:, 0, 0] = 0.5

@@ -11,8 +11,17 @@ from zarr.abc.store import Store
 from weatheasy import const, download
 from weatheasy.error import CFS2Error
 from weatheasy.query import Coords, get_cfs2_data, get_cmip6_data
-from weatheasy.storage import get_store, open_dataset, prepare_dataset, write_batch
+from weatheasy.storage import StorageError, get_store, open_dataset, prepare_dataset, write_batch
 from weatheasy.util import get_storage
+
+
+@pytest.fixture(name='previous_forecast')
+def create_previous_forecast(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root, _ = prepare_cfs2(tmp_path, monkeypatch, missing_reanalysis=False)
+    previous_reanalysis = prepare_previous_forecast(root)
+    monkeypatch.setattr(download, 'utc_now', lambda: datetime(2026, 9, 23, tzinfo=UTC))
+    monkeypatch.setattr(download._Cfs2ReanalysisDownloader, '__call__', lambda _self, _day: [])
+    return root, previous_reanalysis, tmp_path / 'work'
 
 
 @pytest.mark.parametrize('hour', [0, 12])
@@ -46,14 +55,6 @@ def test_cmip6_download_getter_resume_and_cli(
     download.download_cmip6_data(get_store(tmp_path / 'data'))
     download.download_cmip6_data(root.store)
     assert calls == [2000]
-    result = get_cmip6_data(
-        store=root.store,
-        begin=date(2000, 2, 28),
-        end=date(2000, 3, 1),
-        coords=Coords(55.125, 0.125),
-        variables=['tas'],
-    )
-    np.testing.assert_allclose(result, [[283.15, 290, 283.15]])
     np.testing.assert_allclose(
         get_cmip6_data(
             store=get_store(tmp_path / 'data'),
@@ -67,10 +68,8 @@ def test_cmip6_download_getter_resume_and_cli(
     from weatheasy.__main__ import main
 
     target = tmp_path / 'result.csv'
-    monkeypatch.setattr(
-        'sys.argv',
+    main(
         [
-            'weatheasy',
             'query',
             'cmip6',
             '-d',
@@ -83,8 +82,8 @@ def test_cmip6_download_getter_resume_and_cli(
             '0.125',
             'tas',
         ],
+        configure_logging=False,
     )
-    main(configure_logging=False)
     assert target.read_text() == 'DATE,tas\n2000-02-29,290\n'
 
 
@@ -157,13 +156,7 @@ def forecast(self: download._Cfs2ForecastDownloader, begin: date, end: date):
         day += const.ONE_DAY
 
 
-@pytest.mark.parametrize('missing_reanalysis', [False, True])
-def test_cfs2_public_download_extrema_missing_and_resume(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    missing_reanalysis: bool,
-):
+def prepare_cfs2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, missing_reanalysis: bool):
     # Min and max are intentionally different fields; sharing the old band fails.
     flx = {name: const.CFS2_FLX_BANDS[name] for name in ('TMP', 'TMIN', 'TMAX')}
     monkeypatch.setattr(const, 'CFS2_FLX_BANDS', flx)
@@ -196,13 +189,21 @@ def test_cfs2_public_download_extrema_missing_and_resume(
     monkeypatch.setattr(download._Cfs2ForecastDownloader, '__call__', forecast)
     root = get_storage(str(tmp_path / 'data'))
     download.download_cfs2_data(get_store(tmp_path / 'data'), work_dir=tmp_path / 'work')
+    return root, calls
+
+
+@pytest.mark.parametrize('missing_reanalysis', [False, True], ids=['complete', 'missing-history'])
+def test_cfs2_public_download_extrema_missing_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, missing_reanalysis: bool
+):
+    root, calls = prepare_cfs2(tmp_path, monkeypatch, missing_reanalysis=missing_reanalysis)
     download.download_cfs2_data(root.store, work_dir=tmp_path / 'work')
     expected_calls = [date(2026, 9, 17), date(2026, 9, 18)]
     if missing_reanalysis:
         expected_calls.append(date(2026, 9, 18))
     assert calls == expected_calls
     result = get_cfs2_data(
-        store=root.store,
+        store=get_store(tmp_path / 'data'),
         begin=date(2026, 9, 18),
         end=date(2026, 9, 19),
         coords=Coords(55, 0),
@@ -211,40 +212,31 @@ def test_cfs2_public_download_extrema_missing_and_resume(
     expected = np.array([[6.85, 16.85], [-31.15, -21.15], [44.85, 54.85], [50, 60]])
     if missing_reanalysis:
         expected[:, 0] = np.nan
-        from weatheasy.storage import StorageError
+    np.testing.assert_allclose(result, expected, rtol=0, atol=1e-4)
 
-        target = root['reanalysis/flx']
-        target.attrs['write_state'] = 'writing'
-        with pytest.raises(StorageError, match='completed'):
-            get_cfs2_data(
-                store=root.store,
-                begin=date(2026, 9, 18),
-                end=date(2026, 9, 18),
-                coords=Coords(55, 0),
-                variables=['TMP'],
-            )
-        with pytest.raises(StorageError, match='completed'):
-            get_cfs2_data(
-                store=get_store(tmp_path / 'data'),
-                begin=date(2026, 9, 18),
-                end=date(2026, 9, 18),
-                coords=Coords(55, 0),
-                variables=['TMP'],
-            )
-        target.attrs['write_state'] = 'complete'
-    np.testing.assert_allclose(result, expected, atol=1e-4)
-    np.testing.assert_allclose(
-        get_cfs2_data(
+
+def test_cfs2_rejects_uncommitted_reanalysis(tmp_path: Path):
+    root = get_storage(str(tmp_path / 'data'))
+    data = xr.Dataset(
+        {'TMP': (('time', 'latitude', 'longitude'), np.full((1, 2, 2), 12.5), {'units': 'degC'})},
+        coords={'time': [np.datetime64('2026-09-18')], 'latitude': [55, 56], 'longitude': [0, 1]},
+    )
+    write_batch(root.store, 'reanalysis/flx', prepare_dataset(data, crs='EPSG:4326'))
+    root[''].attrs['updated'] = '2026-09-22'
+
+    def read():
+        return get_cfs2_data(
             store=get_store(tmp_path / 'data'),
             begin=date(2026, 9, 18),
-            end=date(2026, 9, 19),
+            end=date(2026, 9, 18),
             coords=Coords(55, 0),
-            variables=['TMP', 'TMIN', 'TMAX', 'RH'],
-        ),
-        expected,
-        atol=1e-4,
-    )
-    check_forecast_replacement(root, monkeypatch, tmp_path / 'work')
+            variables=['TMP'],
+        )
+
+    np.testing.assert_array_equal(read(), [[12.5]])
+    root['reanalysis/flx'].attrs['write_state'] = 'writing'
+    with pytest.raises(StorageError, match='completed'):
+        read()
 
 
 def prepare_previous_forecast(root: zarr.Group):
@@ -262,16 +254,10 @@ def prepare_previous_forecast(root: zarr.Group):
     return previous_reanalysis
 
 
-def check_forecast_replacement(
-    root: zarr.Group,
-    monkeypatch: pytest.MonkeyPatch,
-    work_dir: Path,
+def test_forecast_decode_failure_preserves_previous_issue(
+    previous_forecast: tuple, monkeypatch: pytest.MonkeyPatch
 ):
-    previous_reanalysis = prepare_previous_forecast(root)
-    original_write = download.write_staged
-    monkeypatch.setattr(download, 'utc_now', lambda: datetime(2026, 9, 23, tzinfo=UTC))
-    monkeypatch.setattr(download._Cfs2ReanalysisDownloader, '__call__', lambda _self, _day: [])
-
+    root, _, work_dir = previous_forecast
     original_read = download.read_cfs2
 
     def fail_decode(path: Path, *, kind: str, product: Literal['reanalysis', 'forecast']):
@@ -290,6 +276,13 @@ def check_forecast_replacement(
         with open_dataset(root.store, 'forecast/pgb') as previous:
             np.testing.assert_allclose(previous.RH, 60)
         assert not list(work_dir.glob('weatheasy-forecast-*'))
+
+
+def test_interrupted_second_grid_withdraws_forecast_until_retry(
+    previous_forecast: tuple, monkeypatch: pytest.MonkeyPatch
+):
+    root, previous_reanalysis, work_dir = previous_forecast
+    original_write = download.write_staged
 
     def fail_second_grid(
         store: Store,

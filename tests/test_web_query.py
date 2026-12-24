@@ -1,16 +1,17 @@
 from __future__ import annotations
 
-from copy import copy
 from datetime import date
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 import xarray as xr
 import zarr
-from zarr.storage import MemoryStore
+
+from web_stores import RecordingStore, make_repository
 
 from weatheasy import query as synchronous
+from weatheasy.error import CMIP6DateRangeError, DateRangeError, ERA5DateRangeError
 from weatheasy.query import Coords
 from weatheasy.storage import (
     StorageError,
@@ -22,15 +23,7 @@ from weatheasy.storage import (
 
 
 if TYPE_CHECKING:
-    from anyio import CapacityLimiter
-
     from weatheasy.web.models import DataQuery
-    from weatheasy.web.repository import WeatherRepository
-
-
-@pytest.fixture(name='anyio_backend')
-def get_anyio_backend():
-    return 'asyncio'
 
 
 @pytest.fixture(name='prepared_source', params=['era5', 'cfs2', 'cmip6'])
@@ -98,22 +91,6 @@ def prepared_store(source: str) -> tuple[str, RecordingStore, list[str]]:
     return source, store, variables
 
 
-class RecordingStore(MemoryStore):
-    def __init__(self) -> None:
-        super().__init__()
-        self.read_keys = []
-
-    @override
-    def with_read_only(self, read_only: bool = False) -> RecordingStore:
-        store = copy(self)
-        store._read_only = read_only
-        return store
-
-    async def get(self, key: str, *args, **kwargs):
-        self.read_keys.append(key)
-        return await super().get(key, *args, **kwargs)
-
-
 def make_query(variables: list[str]) -> DataQuery:
     pytest.importorskip('fastapi')
     from weatheasy.web.models import DataQuery
@@ -124,17 +101,6 @@ def make_query(variables: list[str]) -> DataQuery:
         end=date(2020, 3, 2),
         variables=variables,
     )
-
-
-def make_repository(
-    source: str, store: MemoryStore, limiter: CapacityLimiter | None = None
-) -> WeatherRepository:
-    from anyio import CapacityLimiter
-
-    from weatheasy.web.repository import Cfs2Repository, Cmip6Repository, Era5Repository
-
-    repositories = {'cfs2': Cfs2Repository, 'cmip6': Cmip6Repository, 'era5': Era5Repository}
-    return repositories[source](store, limiter if limiter is not None else CapacityLimiter(40))
 
 
 @pytest.mark.anyio
@@ -176,25 +142,34 @@ async def test_async_sources_preserve_coordinate_errors(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize('defect', ['incomplete', 'length', 'schema', 'field_length'])
+@pytest.mark.parametrize(
+    'defect',
+    [{'write_state': 'writing'}, {'committed_length': 99}, {'storage_schema': 'unknown'}],
+    ids=['unpublished', 'invalid-length', 'unknown-schema'],
+)
 async def test_async_sources_reject_uncommitted_or_invalid_groups(
-    prepared_source: tuple[str, RecordingStore, list[str]], defect: str
+    prepared_source: tuple[str, RecordingStore, list[str]], defect: dict
 ):
     pytest.importorskip('fastapi')
 
     source, store, variables = prepared_source
     path = {'era5': 'daily', 'cfs2': 'reanalysis/flx', 'cmip6': 'pr'}[source]
     group = zarr.open_group(store, path=path, mode='a')
-    if defect == 'incomplete':
-        group.attrs['write_state'] = 'writing'
-    elif defect == 'length':
-        group.attrs['committed_length'] = 99
-    elif defect == 'schema':
-        group.attrs['storage_schema'] = 'unknown'
-    else:
-        name = 'pr' if source == 'cmip6' else 'PRATE'
-        array = group.get_array(name)
-        array.resize((array.shape[0] + 1, *array.shape[1:]))
+    group.attrs.update(defect)
+    with pytest.raises(StorageError):
+        await make_repository(source, store).read(make_query(variables))
+
+
+@pytest.mark.anyio
+async def test_async_sources_reject_partially_appended_weather_array(
+    prepared_source: tuple[str, RecordingStore, list[str]],
+):
+    pytest.importorskip('fastapi')
+    source, store, variables = prepared_source
+    path = {'era5': 'daily', 'cfs2': 'reanalysis/flx', 'cmip6': 'pr'}[source]
+    name = 'pr' if source == 'cmip6' else 'PRATE'
+    array = zarr.open_group(store, path=path, mode='a').get_array(name)
+    array.resize((array.shape[0] + 1, *array.shape[1:]))
     with pytest.raises(StorageError):
         await make_repository(source, store).read(make_query(variables))
 
@@ -208,7 +183,7 @@ async def test_async_point_reads_only_requested_weather_chunks(
     source, store, _ = prepared_source
     variable = 'tas' if source == 'cmip6' else 'TMP'
     group = {'era5': 'daily', 'cfs2': 'forecast/flx', 'cmip6': 'tas'}[source]
-    # Explicit weather layout contract: archives128 days, CFS2 forecast64 days.
+    # Explicit weather layout contract: archives 128 days, CFS2 forecast 64 days.
     chunk_size = 64 if source == 'cfs2' else 128
     initial_days = 2 if source == 'cfs2' else 3
     dates = np.arange('2020-03-03', '2020-07-11', dtype='datetime64[D]')
@@ -282,11 +257,10 @@ async def test_cancellation_reaches_weather_chunk_reads(
 
 
 @pytest.mark.anyio
-async def test_async_sources_preserve_invalid_date_errors(
+async def test_reversed_dates_are_rejected_before_storage_access(
     prepared_source: tuple[str, RecordingStore, list[str]],
 ):
     pytest.importorskip('fastapi')
-    from weatheasy.error import CMIP6DateRangeError, DateRangeError, ERA5DateRangeError
 
     source, store, variables = prepared_source
     repository = make_repository(source, store)
@@ -296,11 +270,19 @@ async def test_async_sources_preserve_invalid_date_errors(
     with pytest.raises(DateRangeError):
         await repository.read(query)
     assert store.read_keys == [], 'Invalid date order must be rejected before storage access'
-    if source != 'cfs2':
-        query['begin'] = query['end'] = date(2101, 1, 1)
-        error = ERA5DateRangeError if source == 'era5' else CMIP6DateRangeError
-        with pytest.raises(error):
-            await repository.read(query)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ('source', 'error'), [('era5', ERA5DateRangeError), ('cmip6', CMIP6DateRangeError)]
+)
+async def test_dates_outside_archive_are_rejected(source: str, error: type[Exception]):
+    pytest.importorskip('fastapi')
+    _, store, variables = prepared_store(source)
+    query = make_query(variables)
+    query['begin'] = query['end'] = date(2101, 1, 1)
+    with pytest.raises(error):
+        await make_repository(source, store).read(query)
 
 
 @pytest.mark.anyio
@@ -311,7 +293,7 @@ async def test_cfs2_forecast_field_is_served_only_for_current_issue(issue: str):
 
     source, store, _ = prepared_store('cfs2')
     if issue != 'missing':
-        with synchronous.open_dataset(store, 'forecast/flx') as forecast:
+        with open_dataset(store, 'forecast/flx') as forecast:
             regional = forecast[['PRATE']].rename({'PRATE': 'rain_local'}).load()
         regional['rain_local'] = regional['rain_local'] * 0 + 900
         regional.rain_local.attrs['units'] = 'mm/day'

@@ -25,8 +25,8 @@ def test_summaries_and_units():
             'LHTFL': np.array([50, 100, 150, 100]),
             'PEVPR': np.array([4, 6, 6, 4]),
             'SOILW_0-0.1m': np.array([0.1, 0.2, 0.3, 0.2]),
-            'TMP': np.array([0, 5, 15, 20]),
-            'RH': np.array([50, 60, 70, 60]),
+            'TMP': np.array([0, 5, 11, 20]),
+            'RH': np.array([50, 60, 70, 68]),
             'PRATE': np.array([0, 0.5, 1, 8]),
         }
     )
@@ -36,12 +36,13 @@ def test_summaries_and_units():
             'AET': 3.526530612244898,
             'SWD': 1.473469387755102,
             'SWC': 20,
-            'T_AVG': 10,
-            'RH_AVG': 60,
+            'T_AVG': 9,
+            'RH_AVG': 62,
             'P_SUM': 9.5,
             'P0_INT': 2,
             'P_MAX': 8,
-        }
+        },
+        abs=1e-9,
     )
 
 
@@ -52,12 +53,14 @@ def test_date_arguments_do_not_slice_selected_precipitation():
 
 def test_negative_actual_evaporation(evaporation_calculator: AgroClimateCalculator):
     calculator = evaporation_calculator
-    assert calculator.actual_evapotranspiration_le(BEGIN, END) == pytest.approx(-1.7632653061)
+    assert calculator.actual_evapotranspiration_le(BEGIN, END) == pytest.approx(
+        -1.7632653061, abs=1e-9
+    )
 
 
 def test_water_deficit_includes_negative_evaporation(evaporation_calculator: AgroClimateCalculator):
     calculator = evaporation_calculator
-    assert calculator.soil_water_deficit(BEGIN, END) == pytest.approx(2.7632653061)
+    assert calculator.soil_water_deficit(BEGIN, END) == pytest.approx(2.7632653061, abs=1e-9)
 
 
 @pytest.mark.parametrize('method', ['total_precipitation', 'max_daily_precipitation'])

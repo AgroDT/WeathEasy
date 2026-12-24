@@ -85,6 +85,7 @@ def test_discovery_uses_metadata_only_and_rejects_non_fields(
         {'committed_length': 2},
         {'source_changed_from': '2026-03-02'},
     ],
+    ids=['unpublished', 'unknown-schema', 'invalid-length', 'stale-input'],
 )
 def test_stale_index_cannot_publish_an_invalid_group(daily: xr.Dataset, defect: dict):
     store = MemoryStore()
@@ -194,20 +195,22 @@ def test_cli_lists_and_queries_only_published_names(
     location = str(tmp_path / 'weather.zarr')
     store = storage.get_store(location)
     write_batch(store, 'daily', daily)
-    main(['list-vars', '--store', location])
-    assert 'heat,index' not in capsys.readouterr().out
+    main(['list-vars', '--store', location], configure_logging=False)
+    initial = capsys.readouterr().out
+    assert 'TMP [K]' in initial
+    assert 'heat,index' not in initial
 
     extra = daily.rename(TMP='heat,index')
     extra['heat,index'].attrs.update(long_name='Heat index', long_name_ru='Индекс жары')
     write_batch(store, 'region/north', extra)
-    main(['list-vars', '--store', location])
+    main(['list-vars', '--store', location], configure_logging=False)
     listing = capsys.readouterr().out
     assert 'heat,index [K]' in listing
     assert 'Индекс жары' in listing
     query = ['query', 'era5', '--store', location, '2026-03-01', '2026-03-02', '21', '11']
-    main([*query, 'heat,index'])
+    main([*query, 'heat,index'], configure_logging=False)
     assert capsys.readouterr().out == 'DATE,"heat,index"\n2026-03-01,3\n2026-03-02,7\n'
     with pytest.raises(SystemExit) as exc:
-        main([*query, 'region/north'])
+        main([*query, 'region/north'], configure_logging=False)
     assert exc.value.code == 2
     assert 'Unknown era5 variable: region/north' in capsys.readouterr().err

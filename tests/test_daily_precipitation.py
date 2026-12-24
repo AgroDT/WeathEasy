@@ -1,5 +1,3 @@
-import io
-import sys
 from datetime import date
 from pathlib import Path
 
@@ -7,6 +5,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from weatheasy._cli import main
 from weatheasy.query import Coords, get_cfs2_data, get_cmip6_data, get_era5_data
 from weatheasy.storage import open_dataset, prepare_dataset, write_batch
 from weatheasy.util import get_storage
@@ -48,39 +47,40 @@ def weather_store(tmp_path: Path, source: str):
 
 
 @pytest.mark.parametrize('source', ['cfs2', 'era5', 'cmip6'])
-def test_daily_getter_and_csv_units(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str):
-    from weatheasy.__main__ import main
-
+def test_daily_getter_preserves_precipitation(tmp_path: Path, source: str):
     root, name, _ = weather_store(tmp_path, source)
     getter = {'cfs2': get_cfs2_data, 'era5': get_era5_data, 'cmip6': get_cmip6_data}[source]
     result = getter(store=root.store, begin=BEGIN, end=END, coords=Coords(55, 37), variables=[name])
-    np.testing.assert_allclose(result, [[8, np.nan, 2]])
-    target = tmp_path / 'result.csv'
-    argv = [
-        'weatheasy',
-        'query',
-        source,
-        '-d',
-        str(tmp_path / source),
-        '-o',
-        str(target),
-        BEGIN.isoformat(),
-        END.isoformat(),
-        '55',
-        '37',
-        name,
-    ]
-    monkeypatch.setattr(sys, 'argv', argv)
-    main(configure_logging=False)
-    expected = f'DATE,{name}\n2020-02-28,8\n2020-02-29,NA\n2020-03-01,2\n'
-    assert target.read_text() == expected
+    np.testing.assert_array_equal(result, [[8, np.nan, 2]])
 
-    stdout = io.StringIO()
-    monkeypatch.setattr(sys, 'stdout', stdout)
-    argv[6] = 'stdout'
-    main(configure_logging=False)
-    assert not stdout.closed
-    assert stdout.getvalue() == expected
+
+@pytest.mark.parametrize('source', ['cfs2', 'era5', 'cmip6'])
+@pytest.mark.parametrize('output', ['stdout', 'result.csv'])
+def test_daily_csv_preserves_units_and_missing_dates(
+    tmp_path: Path, capsys: pytest.CaptureFixture, source: str, output: str
+):
+    _, name, _ = weather_store(tmp_path, source)
+    target = tmp_path / output
+    destination = 'stdout' if output == 'stdout' else str(target)
+    main(
+        [
+            'query',
+            source,
+            '-d',
+            str(tmp_path / source),
+            '-o',
+            destination,
+            BEGIN.isoformat(),
+            END.isoformat(),
+            '55',
+            '37',
+            name,
+        ],
+        configure_logging=False,
+    )
+    stdout = capsys.readouterr().out
+    actual = stdout if output == 'stdout' else target.read_text()
+    assert actual == f'DATE,{name}\n2020-02-28,8\n2020-02-29,NA\n2020-03-01,2\n'
 
 
 @pytest.mark.parametrize('source', ['cmip6', 'cfs2', 'era5'])

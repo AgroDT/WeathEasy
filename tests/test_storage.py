@@ -363,24 +363,27 @@ def test_separate_grid_groups_reject_conflicting_append():
         write_batch(store, 'forecast/flx', pgb)
 
 
-def test_append_and_conflict_leave_committed_data_unchanged():
+@pytest.mark.parametrize(
+    ('day', 'units', 'message'),
+    [('2026-01-02', 'K', 'follow'), ('2026-01-03', 'degC', 'conflicting')],
+    ids=['duplicate-day', 'changed-units'],
+)
+def test_conflicting_append_leaves_committed_data_unchanged(day: str, units: str, message: str):
     store = MemoryStore()
     write_batch(store, 'reanalysis/flx', field())
     write_batch(store, 'reanalysis/flx', field(day='2026-01-02'))
-    actual = open_dataset(store, 'reanalysis/flx')
-    committed = actual.load().copy(deep=True)
-    np.testing.assert_array_equal(
-        actual.time.to_numpy(), np.array(['2026-01-01', '2026-01-02'], dtype='datetime64[ns]')
-    )
-    assert CRS.from_wkt(actual.spatial_ref.attrs['crs_wkt']).to_epsg() == 4326
-    with pytest.raises(StorageError, match='follow'):
-        write_batch(store, 'reanalysis/flx', field(day='2026-01-02'))
-    xr.testing.assert_identical(open_dataset(store, 'reanalysis/flx'), committed)
-    changed = field(day='2026-01-03')
-    changed.TMP.attrs['units'] = 'degC'
-    with pytest.raises(StorageError, match='conflicting'):
+    with open_dataset(store, 'reanalysis/flx') as actual:
+        committed = actual.load().copy(deep=True)
+        np.testing.assert_array_equal(
+            actual.time, np.array(['2026-01-01', '2026-01-02'], dtype='datetime64[ns]')
+        )
+        assert CRS.from_wkt(actual.spatial_ref.attrs['crs_wkt']).to_epsg() == 4326
+    changed = field(day=day)
+    changed.TMP.attrs['units'] = units
+    with pytest.raises(StorageError, match=message):
         write_batch(store, 'reanalysis/flx', changed)
-    xr.testing.assert_identical(open_dataset(store, 'reanalysis/flx'), committed)
+    with open_dataset(store, 'reanalysis/flx') as after:
+        xr.testing.assert_identical(after, committed)
 
 
 def test_failed_append_is_not_published_and_retry_recovers_tail(monkeypatch: pytest.MonkeyPatch):
@@ -405,10 +408,14 @@ def test_failed_append_is_not_published_and_retry_recovers_tail(monkeypatch: pyt
         assert zarr.open_group(store).metadata.consolidated_metadata is None
         assert zarr.open_group(store).get_group('grid').attrs['write_state'] == 'writing'
         assert zarr.open_group(store).get_group('grid').attrs['committed_length'] == 1
-    write_batch(store, 'grid', field(day='2026-01-02'))
-    recovered = open_dataset(store, 'grid')
-    np.testing.assert_array_equal(recovered.TMP[0], field().TMP[0])
-    np.testing.assert_array_equal(recovered.TMP[1], field().TMP[0])
+    retry = field(day='2026-01-02')
+    retry.TMP.data += 10
+    write_batch(store, 'grid', retry)
+    with open_dataset(store, 'grid') as recovered:
+        np.testing.assert_array_equal(recovered.TMP, [[[0, 1], [2, 3]], [[10, 11], [12, 13]]])
+        np.testing.assert_array_equal(
+            recovered.time, np.array(['2026-01-01', '2026-01-02'], dtype='datetime64[ns]')
+        )
     with xr.open_zarr(store, group='grid', consolidated=True, chunks=None) as ds:
         assert ds.sizes['time'] == ds.attrs['committed_length'] == 2
         assert ds.attrs['write_state'] == 'complete'
@@ -419,10 +426,11 @@ def test_streamed_month_is_published_only_after_iterator_finishes_and_retry_reco
 
     store = MemoryStore()
     write_batch(store, 'grid', field())
-    before = open_dataset(store, 'grid').load()
 
     def broken_batches():
-        yield field(day='2026-01-02')
+        incomplete = field(day='2026-01-02')
+        incomplete.TMP.data[:] = 99
+        yield incomplete
         assert zarr.open_group(store).get_group('grid').attrs['committed_length'] == 1
         with pytest.raises(StorageError, match='completed'):
             open_dataset(store, 'grid')
@@ -433,12 +441,17 @@ def test_streamed_month_is_published_only_after_iterator_finishes_and_retry_reco
     with pytest.raises(OSError, match='interrupted'):
         write_batches(store, 'grid', broken_batches())
     assert str(last_date(store, 'grid')) == '2026-01-01'
-    write_batches(store, 'grid', (field(day=f'2026-01-0{day}') for day in (2, 3)))
+    second, third = field(day='2026-01-02'), field(day='2026-01-03')
+    second.TMP.data += 10
+    third.TMP.data += 20
+    write_batches(store, 'grid', iter([second, third]))
     with open_dataset(store, 'grid') as result:
-        assert result.sizes['time'] == 3
-        np.testing.assert_array_equal(result.TMP[0], before.TMP[0])
-        np.testing.assert_array_equal(result.TMP[1], field().TMP[0])
-        np.testing.assert_array_equal(result.TMP[2], field().TMP[0])
+        np.testing.assert_array_equal(
+            result.time, np.arange('2026-01-01', '2026-01-04', dtype='datetime64[D]')
+        )
+        np.testing.assert_array_equal(
+            result.TMP, [[[0, 1], [2, 3]], [[10, 11], [12, 13]], [[20, 21], [22, 23]]]
+        )
 
 
 @pytest.mark.parametrize('time_chunk', [64, 128])
@@ -499,13 +512,17 @@ def test_staged_blocks_append_across_partial_chunk(
     store = MemoryStore()
     write_blocks(store, 'grid', [tiled_field], work_dir=tmp_path, time_chunk=time_chunk)
     days = np.arange(3, 132)
-    additions = (
-        tiled_field.isel(time=slice(0, 1)).assign_coords(
-            time=[np.datetime64('2026-01-01') + np.timedelta64(int(day), 'D')]
-        )
-        for day in days
-    )
-    write_blocks(store, 'grid', additions, work_dir=tmp_path, time_chunk=time_chunk)
+
+    def additions():
+        for day in days:
+            data = tiled_field.isel(time=slice(0, 1)).copy(deep=True)
+            data.TMP.data += day
+            data.PRATE.data += 2 * day
+            yield data.assign_coords(
+                time=[np.datetime64('2026-01-01') + np.timedelta64(int(day), 'D')]
+            )
+
+    write_blocks(store, 'grid', additions(), work_dir=tmp_path, time_chunk=time_chunk)
     write_blocks(
         store,
         'grid',
@@ -519,8 +536,8 @@ def test_staged_blocks_append_across_partial_chunk(
             saved.time, np.arange('2026-01-01', '2026-05-14', dtype='datetime64[D]')
         )
         assert saved.attrs['committed_length'] == 133
-        np.testing.assert_array_equal(saved.TMP[3:132, 32, 33], np.full(129, 1121))
-        np.testing.assert_array_equal(saved.PRATE[3:132, 32, 33], np.full(129, 11121))
+        np.testing.assert_array_equal(saved.TMP[3:132, 32, 33], 1121 + days)
+        np.testing.assert_array_equal(saved.PRATE[3:132, 32, 33], 11121 + 2 * days)
         assert saved.TMP[-1, 32, 33] == 3365
 
 
@@ -537,9 +554,11 @@ def test_staged_partial_append_retry_preserves_committed_values(
     store = MemoryStore()
     before = xr.full_like(tiled_field, np.nan) if missing_committed else tiled_field
     write_blocks(store, 'grid', [before], work_dir=tmp_path)
-    addition = tiled_field.assign_coords(
+    addition = tiled_field.copy(deep=True).assign_coords(
         time=np.arange('2026-01-04', '2026-01-07', dtype='datetime64[D]')
     )
+    addition.TMP.data += 10
+    addition.PRATE.data += 20
     original = storage._copy_staged
 
     def fail_after_copy(target, staged, count, written):  # noqa: ANN001
@@ -787,6 +806,8 @@ def test_failed_append_restores_committed_time_chunk(
         field().isel(time=np.zeros(committed, dtype=int)).assign_coords(time=dates[:committed])
     )
     addition = field().isel(time=[0, 0]).assign_coords(time=dates[committed:])
+    addition.TMP.data[0] += 10
+    addition.TMP.data[1] += 20
     write_batch(store, 'daily', history)
     original_copy = _copy_staged
 
@@ -810,7 +831,8 @@ def test_failed_append_restores_committed_time_chunk(
     append(addition)
     with open_dataset(store, 'daily') as result:
         np.testing.assert_array_equal(result.time, dates)
-        np.testing.assert_array_equal(result.TMP, np.tile(field().TMP, (committed + 2, 1, 1)))
+        np.testing.assert_array_equal(result.TMP[:committed], history.TMP)
+        np.testing.assert_array_equal(result.TMP[-2:], [[[10, 11], [12, 13]], [[20, 21], [22, 23]]])
 
 
 def test_failed_append_restores_absent_committed_chunk(monkeypatch: pytest.MonkeyPatch):

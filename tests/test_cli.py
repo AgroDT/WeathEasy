@@ -10,6 +10,41 @@ import pytest
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from fsspec.implementations.memory import MemoryFileSystem
+
+
+def write_temperature(tmp_path: Path, group: str, variable: str, units: str, temperature: float):
+    import numpy as np
+    import xarray as xr
+
+    from weatheasy.storage import get_store, prepare_dataset, set_group_attrs, write_batch
+
+    store = tmp_path / 'weather.zarr'
+    if group == 'reanalysis/flx':
+        set_group_attrs(get_store(store), '', updated='2000-01-05')
+    write_batch(
+        get_store(store),
+        group,
+        prepare_dataset(
+            xr.Dataset(
+                {
+                    variable: (
+                        ('time', 'latitude', 'longitude'),
+                        temperature + np.array([[[0.0, 1.0], [2.0, 3.0]]]),
+                        {'units': units},
+                    )
+                },
+                coords={
+                    'time': [np.datetime64('2000-01-01')],
+                    'latitude': [55.0, 56.0],
+                    'longitude': [37.0, 38.0],
+                },
+            ),
+            crs='EPSG:4326',
+        ),
+    )
+    return store
+
 
 # Help must be available even when all command dependencies are unavailable.
 @pytest.mark.parametrize(
@@ -19,6 +54,7 @@ if TYPE_CHECKING:
         ['--version'],
         ['list-vars', '--help'],
     ],
+    ids=['help', 'version', 'command-help'],
 )
 def test_cli_metadata_does_not_import_command_dependencies(arguments: list[str]):
     script = """
@@ -44,45 +80,17 @@ runpy.run_module('weatheasy', run_name='__main__')
 
 
 @pytest.mark.parametrize(
-    ('source', 'group', 'variable', 'units'),
+    ('source', 'group', 'variable', 'units', 'temperature'),
     [
-        ('cmip6', 'tas', 'tas', 'K'),
-        ('cfs2', 'reanalysis/flx', 'TMP', 'degC'),
-        ('era5', 'daily', 'TMP', 'degC'),
+        ('cmip6', 'tas', 'tas', 'K', 280.25),
+        ('cfs2', 'reanalysis/flx', 'TMP', 'degC', 7.25),
+        ('era5', 'daily', 'TMP', 'degC', 7.25),
     ],
 )
 def test_query_local_store_without_optional_imports(
-    tmp_path: Path, source: str, group: str, variable: str, units: str
+    tmp_path: Path, source: str, group: str, variable: str, units: str, *, temperature: float
 ):
-    import numpy as np
-    import xarray as xr
-
-    from weatheasy.storage import get_store, prepare_dataset, set_group_attrs, write_batch
-
-    store = tmp_path / 'weather.zarr'
-    if source == 'cfs2':
-        set_group_attrs(get_store(store), '', updated='2000-01-05')
-    write_batch(
-        get_store(store),
-        group,
-        prepare_dataset(
-            xr.Dataset(
-                {
-                    variable: (
-                        ('time', 'latitude', 'longitude'),
-                        np.array([[[280.25, 290.0], [310.0, 320.0]]]),
-                        {'units': units},
-                    )
-                },
-                coords={
-                    'time': [np.datetime64('2000-01-01')],
-                    'latitude': [55.0, 56.0],
-                    'longitude': [37.0, 38.0],
-                },
-            ),
-            crs='EPSG:4326',
-        ),
-    )
+    store = write_temperature(tmp_path, group, variable, units, temperature)
     script = """
 import importlib.abc
 import sys
@@ -116,54 +124,30 @@ print('stdout-still-open')
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout == f'DATE,{variable}\n2000-01-01,280.25\nstdout-still-open\n'
+    assert result.stdout == f'DATE,{variable}\n2000-01-01,{temperature}\nstdout-still-open\n'
 
 
-def test_query_s3_result_reuses_store_filesystem(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    import numpy as np
-    import xarray as xr
-    from fsspec.implementations.memory import MemoryFileSystem
-
+def test_query_s3_result_reuses_store_filesystem(
+    memory_fs: MemoryFileSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     from weatheasy import locations
     from weatheasy._cli import main
     from weatheasy.file_storage import FileStore, get_file_store
-    from weatheasy.storage import get_store, prepare_dataset, write_batch
+    from weatheasy.storage import get_store
 
-    weather = get_store(tmp_path / 'weather.zarr')
-    write_batch(
-        weather,
-        'tas',
-        prepare_dataset(
-            xr.Dataset(
-                {
-                    'tas': (
-                        ('time', 'latitude', 'longitude'),
-                        np.array([[[280.25, 290], [310, 320]]]),
-                        {'units': 'K'},
-                    )
-                },
-                coords={
-                    'time': [np.datetime64('2000-01-01')],
-                    'latitude': [55, 56],
-                    'longitude': [37, 38],
-                },
-            ),
-            crs='EPSG:4326',
-        ),
-    )
-    fs = MemoryFileSystem()
+    weather = get_store(write_temperature(tmp_path, 'tas', 'tas', 'K', 280.25))
     resolved = []
 
     def files(uri, *, filesystem=None):  # noqa: ANN001
         resolved.append((uri, filesystem))
-        return FileStore(fs, uri[5:]) if uri.startswith('s3://') else get_file_store(uri)
+        return FileStore(memory_fs, uri[5:]) if uri.startswith('s3://') else get_file_store(uri)
 
     opened = []
 
     def store(uri, *, filesystem=None):  # noqa: ANN001
         assert uri == 's3://weather/prepared'
         assert filesystem is not None
-        assert filesystem.sync_fs is fs
+        assert filesystem.sync_fs is memory_fs
         opened.append(uri)
         return weather
 
@@ -186,8 +170,8 @@ def test_query_s3_result_reuses_store_filesystem(tmp_path: Path, monkeypatch: py
         configure_logging=False,
     )
     assert opened == ['s3://weather/prepared']
-    assert resolved == [('s3://weather/prepared', None), ('s3://results/query.csv', fs)]
-    assert fs.cat('results/query.csv') == b'DATE,tas\n2000-01-01,280.25\n'
+    assert resolved == [('s3://weather/prepared', None), ('s3://results/query.csv', memory_fs)]
+    assert memory_fs.cat('results/query.csv') == b'DATE,tas\n2000-01-01,280.25\n'
 
 
 @pytest.mark.parametrize('source', ['cfs2', 'cmip6'])
@@ -233,21 +217,18 @@ def test_download_dispatches_prepared_store_and_local_workdir(
 
 @pytest.mark.parametrize('source', ['cfs2', 'cmip6', 'era5'])
 def test_download_cli_preserves_s3_cache_uri(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+    memory_fs: MemoryFileSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
 ):
-    from fsspec.implementations.memory import MemoryFileSystem
-
     from weatheasy import download, era5, locations
     from weatheasy._cli import main
     from weatheasy.file_storage import FileStore
 
-    fs = MemoryFileSystem()
     resolved = []
 
     def files(uri: str, *, filesystem=None):  # noqa: ANN001
         resolved.append(uri)
-        assert filesystem is None or filesystem is fs
-        return FileStore(fs, uri.removeprefix('s3://'))
+        assert filesystem is None or filesystem is memory_fs
+        return FileStore(memory_fs, uri.removeprefix('s3://'))
 
     calls = []
 
@@ -270,4 +251,4 @@ def test_download_cli_preserves_s3_cache_uri(
     assert resolved == ['s3://weather/raw', 's3://weather/raw']
     assert len(calls) == 1
     assert calls[0].root == 'weather/raw'
-    assert calls[0].fs is fs
+    assert calls[0].fs is memory_fs

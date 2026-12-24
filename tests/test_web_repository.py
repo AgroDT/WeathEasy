@@ -15,11 +15,6 @@ if TYPE_CHECKING:
     from weatheasy.web.repository import ReadPlan
 
 
-@pytest.fixture(name='anyio_backend')
-def get_anyio_backend():
-    return 'asyncio'
-
-
 @pytest.fixture(name='query')
 def create_query() -> DataQuery:
     pytest.importorskip('fastapi')
@@ -276,7 +271,21 @@ async def test_queued_read_times_out_without_starting_io(query: DataQuery):
     assert limiter.borrowed_tokens == 0
 
 
-def test_storage_timeout_returns_504_before_streaming(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize(
+    ('path', 'params', 'limiter'),
+    [
+        (
+            '/era5',
+            {'lat': 55, 'lon': 37, 'begin': '2020-03-01', 'end': '2020-03-01', 'var': 'TMP'},
+            'read',
+        ),
+        ('/variables', {}, 'discovery'),
+    ],
+    ids=['weather-query', 'variable-discovery'],
+)
+def test_storage_timeout_returns_504_before_streaming(
+    monkeypatch: pytest.MonkeyPatch, path: str, params: dict, limiter: str
+):
     pytest.importorskip('fastapi')
     import asyncio
 
@@ -305,16 +314,14 @@ def test_storage_timeout_returns_504_before_streaming(monkeypatch: pytest.Monkey
         )
     )
     with TestClient(app) as client:
-        response = client.get(
-            '/era5',
-            params={'lat': 55, 'lon': 37, 'begin': '2020-03-01', 'end': '2020-03-02', 'var': 'TMP'},
-        )
+        response = client.get(path, params=params)
         assert response.status_code == 504
         assert response.json() == {'detail': 'Storage read timed out'}
         assert cancelled.is_set()
-        assert client.app_state['era5_repository'].read_limiter.borrowed_tokens == 0
-        cancelled.clear()
-        assert client.get('/variables').status_code == 504
-        assert cancelled.is_set()
-        assert client.app_state['discovery_limiter'].borrowed_tokens == 0
+        slots = (
+            client.app_state['era5_repository'].read_limiter
+            if limiter == 'read'
+            else client.app_state['discovery_limiter']
+        )
+        assert slots.borrowed_tokens == 0
         assert client.get('/livez').status_code == 200

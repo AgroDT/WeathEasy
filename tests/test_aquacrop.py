@@ -19,6 +19,14 @@ from weatheasy.storage import StorageError, get_store, prepare_dataset, write_ba
 from weatheasy.util import get_storage
 
 
+# Scalar FAO-56 equations 6, 21-25, 37 and 39 for days 59-62 at 50.8 N, 100 m.
+# Rs = 10 MJ/m²/day, P = 100.1 kPa. Only the selected mean temperature changes.
+DAILY_ET0 = (1.826886, 1.847970, 1.868562, 1.888669)
+LOCAL_ET0 = (1.797562, np.nan, 1.841553, 1.862778)
+DAILY_RAIN = (8, np.nan, 0, 2)
+LOCAL_RAIN = (12, np.nan, 0, 1)
+
+
 @pytest.fixture(name='regional_weather')
 def create_regional_weather(tmp_path: Path):
     return weather_store(tmp_path, ('rain',))
@@ -73,21 +81,10 @@ def test_et0_fao_uccle_example():
     assert _et0_fao56_for_uccle() == pytest.approx(3.88, abs=0.02)
 
 
-def test_et0_array_matches_scalar():
-    result = _et0_fao56_for_uccle(t_mean=[16.9, 16.9])
-    assert result.shape == (2,)
-    np.testing.assert_allclose(result, _et0_fao56_for_uccle())
-
-
-def test_et0_uses_mean_temperature():
-    result = _et0_fao56_for_uccle(t_mean=[16.9, 23])
-    assert result[1] != result[0]
-
-
-def test_et0_preserves_missing_temperature():
-    result = _et0_fao56_for_uccle(t_mean=[16.9, np.nan])
-    assert np.isfinite(result[0])
-    assert np.isnan(result[1])
+def test_et0_broadcasts_mean_temperature_and_preserves_missing_values():
+    # Scalar FAO-56 eq. 6 for example 18, varying only the daily mean.
+    result = _et0_fao56_for_uccle(t_mean=[16.9, 19, np.nan])
+    np.testing.assert_allclose(result, [3.879409, 3.964125, np.nan], atol=1e-6, rtol=0)
 
 
 def test_et0_converts_wind_height():
@@ -116,9 +113,9 @@ def test_polar_day_radiation():
     assert extraterrestrial_radiation(90, 172) > 0
 
 
-@pytest.mark.parametrize(('rs0', 'rs'), [(0, 0), (1e-15, 22.07)])
-def test_et0_handles_negligible_clear_sky_radiation(rs0: float, rs: float):
-    assert np.isfinite(_et0_fao56_for_uccle(rs0=rs0, rs=rs))
+@pytest.mark.parametrize(('rs0', 'rs', 'expected'), [(0, 0, 1.008223), (1e-15, 22.07, 3.386873)])
+def test_et0_handles_negligible_clear_sky_radiation(rs0: float, rs: float, expected: float):
+    assert _et0_fao56_for_uccle(rs0=rs0, rs=rs) == pytest.approx(expected, abs=1e-6)
 
 
 def weather_store(tmp_path: Path, extras: tuple[str, ...] = ()):
@@ -132,7 +129,8 @@ def weather_store(tmp_path: Path, extras: tuple[str, ...] = ()):
         'WIND': 2.78,
         'PRES': 1001,
         'RH': 100 * 1.409 / 1.997,
-        'DSWRF': 22.07 / 0.0864,
+        # Stay below clear-sky radiation so the day of year affects ET0.
+        'DSWRF': 10 / 0.0864,
         'PRATE': np.array([8, np.nan, 0.5, 2]),
     }
     coords = {'time': dates, 'latitude': [50.8, 50.9], 'longitude': [4.3, 4.4]}
@@ -169,7 +167,7 @@ def weather_store(tmp_path: Path, extras: tuple[str, ...] = ()):
         )
 
     write_batch(root.store, 'daily', dataset(values))
-    regional = {'t_local': [23, np.nan, 23, 23], 'rain': [12, np.nan, 0.25, 1]}
+    regional = {'t_local': [19, np.nan, 19, 19], 'rain': [12, np.nan, 0.25, 1]}
     for key in extras:
         path = 'extras/' + key
         write_batch(root.store, path, dataset({key: regional[key]}))
@@ -189,36 +187,26 @@ def read_weather(root: zarr.Group, **kwargs):
 
 
 @pytest.mark.parametrize(
-    'extras',
-    [(), ('t_local',), ('rain',), ('t_local', 'rain')],
+    ('variables', 'rain', 'et0'),
+    [
+        ({}, DAILY_RAIN, DAILY_ET0),
+        ({'TMP': 't_local'}, DAILY_RAIN, LOCAL_ET0),
+        ({'PRATE': 'rain'}, LOCAL_RAIN, DAILY_ET0),
+        ({'TMP': 't_local', 'PRATE': 'rain'}, LOCAL_RAIN, LOCAL_ET0),
+    ],
     ids=['raw', 'temperature-only', 'precipitation-only', 'both-regional'],
 )
 def test_adapter_selects_independent_inputs_from_readonly_store(
-    tmp_path: Path,
-    extras: tuple[str, ...],
+    tmp_path: Path, variables: dict, rain: tuple, et0: tuple
 ):
-    root = weather_store(tmp_path, extras)
-    root = zarr.open_group(root.store, mode='r')
-    raw = read_weather(root)
-    roles = {'t_local': 'TMP', 'rain': 'PRATE'}
-    actual = read_weather(root, variables={roles[name]: name for name in extras})
-    np.testing.assert_allclose(raw.pr, [8, np.nan, 0, 2], rtol=1e-6)
-    np.testing.assert_allclose(actual.pr, [12, np.nan, 0, 1] if 'rain' in extras else raw.pr)
-    np.testing.assert_allclose(actual.tmin, 12.3)
-    np.testing.assert_allclose(actual.tmax, 21.5)
+    weather_store(tmp_path, tuple(variables.values()))
+    readonly = zarr.open_group(get_store(tmp_path / 'weather'), mode='r')
+    actual = read_weather(readonly, variables=variables)
     assert actual.dtype.names == ('tmin', 'tmax', 'pr', 'et0')
-    if 't_local' in extras:
-        regional_et0 = _et0_fao56_for_uccle(
-            t_mean=23,
-            rs0=0.752 * extraterrestrial_radiation(50.8, 59),
-        )
-        assert actual.et0[0] == pytest.approx(regional_et0)
-        assert np.isnan(actual.et0[1])  # Existing regional NaN never falls back to raw.
-    else:
-        np.testing.assert_allclose(actual.et0, raw.et0)
-    # Verify pressure/radiation conversions and leap/month day ordering through real getter.
-    expected = _et0_fao56_for_uccle(rs0=0.752 * extraterrestrial_radiation(50.8, [59, 60, 61, 62]))
-    np.testing.assert_allclose(raw.et0, np.where(expected > 0, expected, np.nan), rtol=1e-6)
+    np.testing.assert_array_equal(actual.pr, rain)
+    np.testing.assert_allclose(actual.tmin, 12.3, atol=1e-6, rtol=0)
+    np.testing.assert_allclose(actual.tmax, 21.5, atol=1e-6, rtol=0)
+    np.testing.assert_allclose(actual.et0, et0, atol=1e-6, rtol=0)
 
 
 def test_regional_precipitation_nan_does_not_fall_back(regional_weather: zarr.Group):
@@ -235,40 +223,30 @@ def test_nonpositive_et0_becomes_nan(regional_weather: zarr.Group):
     assert np.isnan(read_weather(regional_weather).et0[3])
 
 
-def test_adapter_reads_regional_fields_from_store_path(tmp_path: Path):
-    weather_store(tmp_path, ('t_local', 'rain'))
-    actual = get_weather_data(
-        store=get_store(tmp_path / 'weather'),
-        variables={'TMP': 't_local', 'PRATE': 'rain'},
-        latitude=50.8,
-        longitude=4.3,
-        altitude=100,
-        start=date(2020, 2, 28),
-        end=date(2020, 3, 2),
-    )
-    np.testing.assert_allclose(actual.pr, [12, np.nan, 0, 1])
-    assert np.isnan(actual.et0[1])
-    assert actual.et0[0] == pytest.approx(
-        _et0_fao56_for_uccle(t_mean=23, rs0=0.752 * extraterrestrial_radiation(50.8, 59))
-    )
+@pytest.mark.parametrize(
+    ('name', 'message'),
+    [('missing', 'Unknown era5 variable'), ('TMP', 'requires mm/day')],
+    ids=['unknown-field', 'wrong-units'],
+)
+def test_adapter_rejects_invalid_precipitation_selection(
+    regional_weather: zarr.Group, name: str, message: str
+):
+    with pytest.raises(ValueError, match=message):
+        read_weather(regional_weather, variables={'PRATE': name})
 
 
-def test_adapter_rejects_unavailable_or_incompatible_inputs(regional_weather: zarr.Group):
-    with pytest.raises(ValueError, match='Unknown era5 variable'):
-        read_weather(regional_weather, variables={'PRATE': 'missing'})
-    with pytest.raises(ValueError, match='requires mm/day'):
-        read_weather(regional_weather, variables={'PRATE': 'TMP'})
+def test_unpublished_rain_does_not_block_standard_precipitation(regional_weather: zarr.Group):
     regional_weather['extras/rain'].attrs['write_state'] = 'writing'
     with pytest.raises(StorageError, match='completed'):
         read_weather(regional_weather, variables={'PRATE': 'rain'})
-    np.testing.assert_allclose(read_weather(regional_weather).pr, [8, np.nan, 0, 2])
+    np.testing.assert_array_equal(read_weather(regional_weather).pr, DAILY_RAIN)
 
 
 def test_adapter_can_use_one_array_for_multiple_inputs(regional_weather: zarr.Group):
     actual = read_weather(regional_weather, variables={'TMP': 'TMAX'})
-    np.testing.assert_allclose(actual.tmin, 12.3)
-    np.testing.assert_allclose(actual.tmax, 21.5)
-    expected = _et0_fao56_for_uccle(
-        t_mean=21.5, rs0=0.752 * extraterrestrial_radiation(50.8, [59, 60, 61, 62])
+    np.testing.assert_allclose(actual.tmin, 12.3, atol=1e-6, rtol=0)
+    np.testing.assert_allclose(actual.tmax, 21.5, atol=1e-6, rtol=0)
+    # Same four days with Tmean = Tmax = 21.5 °C.
+    np.testing.assert_allclose(
+        actual.et0, [1.764751, 1.788359, 1.811414, 1.833928], atol=1e-6, rtol=0
     )
-    np.testing.assert_allclose(actual.et0, expected, rtol=1e-6)

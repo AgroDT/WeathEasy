@@ -81,8 +81,7 @@ the injected result name explicitly with `name`:
 
 ```python
 @pytest.fixture(name='weather_store')
-def create_weather_store(tmp_path: Path):
-    ...
+def create_weather_store(tmp_path: Path): ...
 ```
 
 Move repeated preparation into local fixtures. Keep the action under test and
@@ -97,6 +96,11 @@ environment variables. Do not hide business-specific preparation in it.
 Use function scope for mutable stores, arrays, and counters. Consider
 broader scopes only for safely reusable data or resources, after measuring
 setup costs. Do not share mutable state between tests to save time.
+
+Use the shared `memory_fs` or `remote_cache` fixture for in-memory file storage.
+Default fsspec memory filesystems share files across instances. Keep temporary
+downloads under `tmp_path` and use `isolated_work_dir` for platform defaults.
+Set any required `WEATHEASY__` environment variables inside the test.
 
 Use `yield` when a fixture owns a resource that must remain available during
 the test and be closed afterward. Prefer a context manager around `yield` so
@@ -149,6 +153,12 @@ independently derived expectations.
 For numerical results, choose explicit tolerances appropriate to the behavior.
 Check NaNs and missing dates where they carry meaning. Do not update expected
 values, weaken assertions, or add skips merely to make a failing test pass.
+
+Choose data that makes the relevant error visible. Give adjacent dates and
+grid cells distinct values. For recovery tests, distinguish committed rows,
+interrupted writes and retried data. For daily reductions, use hourly values
+whose mean differs from the midpoint of the extrema. Exercise month and year
+boundaries where the calculation depends on the next midnight.
 
 For important regression tests, identify a small semantic change that the test
 would detect. When safe and inexpensive, verify this with a temporary mutation

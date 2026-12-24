@@ -2,30 +2,24 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from copy import copy
 from datetime import date, timedelta
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 import xarray as xr
 from zarr.storage import MemoryStore
 
+from web_stores import RecordingStore, make_repository
+
 from weatheasy.query import Coords
 from weatheasy.storage import prepare_dataset, set_group_attrs, write_batch
 
 
 if TYPE_CHECKING:
-    from anyio import CapacityLimiter
     from starlette.types import Message
 
     from weatheasy.web.models import DataQuery
-    from weatheasy.web.repository import WeatherRepository
-
-
-@pytest.fixture(name='anyio_backend')
-def get_anyio_backend():
-    return 'asyncio'
 
 
 @pytest.fixture(name='prepared_stream', params=['era5', 'cfs2', 'cmip6'])
@@ -60,32 +54,6 @@ def create_prepared_stream(request: pytest.FixtureRequest):
     return source, store, query
 
 
-class RecordingStore(MemoryStore):
-    def __init__(self) -> None:
-        super().__init__()
-        self.read_keys = []
-
-    @override
-    def with_read_only(self, read_only: bool = False) -> RecordingStore:
-        store = copy(self)
-        store._read_only = read_only
-        return store
-
-    async def get(self, key: str, *args, **kwargs):
-        self.read_keys.append(key)
-        return await super().get(key, *args, **kwargs)
-
-
-def repository_for(
-    source: str, store: MemoryStore, limiter: CapacityLimiter, **kwargs
-) -> WeatherRepository:
-    from weatheasy.web.repository import Cfs2Repository, Cmip6Repository, Era5Repository
-
-    return {'era5': Era5Repository, 'cfs2': Cfs2Repository, 'cmip6': Cmip6Repository}[source](
-        store, limiter, **kwargs
-    )
-
-
 @pytest.mark.anyio
 async def test_http_stream_sends_first_batch_before_reading_rest_and_loads_metadata_once(
     prepared_stream: tuple[str, RecordingStore, DataQuery],
@@ -97,7 +65,7 @@ async def test_http_stream_sends_first_batch_before_reading_rest_and_loads_metad
 
     source, store, query = prepared_stream
     limiter = CapacityLimiter(1)
-    repository = repository_for(source, store, limiter)
+    repository = make_repository(source, store, limiter)
     response = await data_response(repository, query, Settings(_env_file=None))
     variable = query['variables'][0]
     messages = []
@@ -111,7 +79,7 @@ async def test_http_stream_sends_first_batch_before_reading_rest_and_loads_metad
             chunks = [key for key in store.read_keys if f'/{variable}/c/' in key]
             first_group = {'era5': 'daily', 'cfs2': 'reanalysis/flx', 'cmip6': variable}[source]
             assert chunks == [f'{first_group}/{variable}/c/0/0/0'], (
-                'First output must precede reads for later64-day batches'
+                'First output must precede reads for later 64-day batches'
             )
             await limiter.acquire()
             limiter.release()
@@ -130,15 +98,15 @@ async def test_http_stream_sends_first_batch_before_reading_rest_and_loads_metad
     assert json.loads(body) == expected
     chunks = [key for key in store.read_keys if f'/{variable}/c/' in key]
     if source == 'cfs2':
-        # Reanalysis128-day chunk0 serves both first batches. Forecast64-day
-        # chunk0 serves the forecast part of batch2 and both days of batch3.
+        # Reanalysis 128-day chunk 0 serves both first batches. Forecast 64-day
+        # chunk 0 serves the forecast part of batch 2 and both days of batch 3.
         expected_chunks = {
             f'reanalysis/flx/{variable}/c/0/0/0': 2,
             f'forecast/flx/{variable}/c/0/0/0': 2,
         }
     else:
-        # Missing day65 shifts final dates128/129 to stored positions127/128.
-        # Archive chunks contain128 samples, so batch3 crosses their boundary.
+        # Missing day 65 shifts final dates 128/129 to stored positions 127/128.
+        # Archive chunks contain 128 samples, so batch 3 crosses their boundary.
         group = 'daily' if source == 'era5' else variable
         expected_chunks = {
             f'{group}/{variable}/c/0/0/0': 3,
@@ -177,7 +145,7 @@ async def test_late_storage_timeout_aborts_json_after_first_batch(
         return await original_get(key, *args, **kwargs)
 
     monkeypatch.setattr(store, 'get', blocked_get)
-    repository = repository_for(source, store, limiter, operation_timeout=1)
+    repository = make_repository(source, store, limiter, operation_timeout=1)
     response = await data_response(repository, query, Settings(_env_file=None))
     # Trigger the short deadline only after the first batch has succeeded.
     repository._reader.operation_timeout = 0.02
@@ -229,7 +197,7 @@ async def test_cancel_after_first_batch_cancels_next_chunk_reads(
 
     monkeypatch.setattr(store, 'get', blocked_get)
     response = await data_response(
-        repository_for(source, store, limiter), query, Settings(_env_file=None)
+        make_repository(source, store, limiter), query, Settings(_env_file=None)
     )
 
     async def send(message: Message):

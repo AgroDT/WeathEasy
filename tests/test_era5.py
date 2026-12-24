@@ -14,6 +14,7 @@ from weatheasy import const, era5
 from weatheasy.era5_download import CdsRequests
 from weatheasy.era5_grib import read_grib
 from weatheasy.era5_requests import EXTRA, needed_files
+from weatheasy.file_storage import FileStore
 from weatheasy.query import Coords, get_era5_data
 from weatheasy.raw_cache import DownloadCache
 from weatheasy.storage import StorageError, get_store, open_dataset, prepare_dataset, write_batches
@@ -33,12 +34,7 @@ ACCUMULATED_VARIABLES = {
 }
 
 
-@pytest.fixture(name='isolated_work_dir', autouse=True)
-def init_isolated_work_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
-    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'local-app-data'))
-    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
-    monkeypatch.setenv('USERPROFILE', str(tmp_path / 'home'))
+pytestmark = pytest.mark.usefixtures('isolated_work_dir')
 
 
 @pytest.fixture(name='cds_client')
@@ -62,19 +58,36 @@ def create_cds_client(monkeypatch: pytest.MonkeyPatch):
     return client
 
 
-@pytest.fixture(
-    name='hourly_month',
-    params=[date(2000, 2, 1), date(2000, 12, 1)],
-    ids=['leap-february', 'december'],
-)
-def create_hourly_month(request: pytest.FixtureRequest):
-    month = request.param
-    main = source(month)
-    boundary = source(era5.next_month(month), boundary=True)
-    # 23 UTC is deliberately wrong; only the next midnight has the full accumulation.
-    main['tp'][23::24] = 0.001
-    boundary['tp'][:] = 0.012
-    return month, main, boundary
+@pytest.fixture(name='interrupted_job')
+def create_interrupted_job(
+    tmp_path: Path, cds_client: 'FakeCDSClient', monkeypatch: pytest.MonkeyPatch
+):
+    store_path = tmp_path / 'store'
+    bbox = (55.3, 37.1, 55.2, 37.3)
+
+    def interrupt(_self, _request, _call, path):  # noqa: ANN001
+        # The journal must already be on disk before the SDK waits/downloads.
+        saved = era5.group_attrs(get_store(store_path), '')['era5_requests']
+        assert list(saved.values()) == ['job-1']
+        Path(path).write_bytes(b'partial download')
+        msg = 'download interrupted'
+        raise OSError(msg)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FakeCDSClient, '_download', interrupt)
+        with pytest.raises(OSError, match='download interrupted'):
+            monthly_inputs(cds_client, tmp_path / 'cache', bbox, get_store(store_path)).retrieve(
+                date(2000, 1, 1), boundary=True
+            )
+        saved = era5.group_attrs(get_store(store_path), '')['era5_requests']
+    store = get_store(store_path)
+    cache = tmp_path / 'cache'
+    return monthly_inputs(cds_client, cache, bbox, store), store, saved, cache
+
+
+@pytest.fixture(name='hourly_month')
+def create_hourly_month():
+    return hourly_inputs(date(2000, 2, 1), date(2000, 3, 1))
 
 
 @pytest.fixture(name='january_store')
@@ -90,10 +103,15 @@ def create_january_store(
 
 
 @pytest.fixture(name='block_days')
-def create_block_days(monkeypatch: pytest.MonkeyPatch):
-    """Supply known daily fields; these tests exercise publication, not hourly reduction."""
-    monkeypatch.setattr(const, 'ERA5_FIRST_YEAR', 2000)
+def create_block_days(monkeypatch: pytest.MonkeyPatch, daily_fields: list[date]):
     monkeypatch.setattr(era5, 'utc_now', lambda: datetime(2000, 6, 6, tzinfo=UTC))
+    return daily_fields
+
+
+@pytest.fixture(name='daily_fields')
+def create_daily_fields(monkeypatch: pytest.MonkeyPatch):
+    """Supply daily fields for cache and publication tests."""
+    monkeypatch.setattr(const, 'ERA5_FIRST_YEAR', 2000)
     template = prepare_dataset(
         xr.Dataset(
             {
@@ -166,12 +184,25 @@ def assert_block_result(store, processed: list[date], work: Path):  # noqa: ANN0
     assert not list(work.rglob('*.raw'))
 
 
+def hourly_inputs(month: date, following: date):
+    main = source(month)
+    boundary = source(following, boundary=True)
+    # 23 UTC is deliberately wrong. Only the next midnight has the full accumulation.
+    main['tp'][23::24] = 0.001
+    boundary['tp'][:] = 0.012
+    return month, main, boundary
+
+
 def source(month: date, *, boundary: bool = False):
     first = np.datetime64(month, 'h')
     times = (
         [first]
         if boundary
-        else np.arange(first, np.datetime64(era5.next_month(month), 'h'), np.timedelta64(1, 'h'))
+        else np.arange(
+            first,
+            (first.astype('datetime64[M]') + np.timedelta64(1, 'M')).astype('datetime64[h]'),
+            np.timedelta64(1, 'h'),
+        )
     )
     values = {}
     defaults = {
@@ -248,17 +279,38 @@ def monthly_inputs(client, cache, bbox, store):  # noqa: ANN001
     return era5._MonthlyInputs(CdsRequests(client, store), cache, bbox)
 
 
-def test_daily_reduction_preserves_month_dates(hourly_month: tuple):
+@pytest.mark.parametrize(
+    ('month', 'following'),
+    [(date(2000, 2, 1), date(2000, 3, 1)), (date(2000, 12, 1), date(2001, 1, 1))],
+    ids=['leap-february', 'year-end'],
+)
+def test_daily_reduction_preserves_month_dates_and_last_midnight(month: date, following: date):
+    _, main, boundary = hourly_inputs(month, following)
+    days = np.arange(np.datetime64(month), np.datetime64(following))
+    result = xr.concat([era5.process_day(main, boundary, day) for day in days.tolist()], dim='time')
+    np.testing.assert_array_equal(result.time, days.astype('datetime64[ns]'))
+    np.testing.assert_allclose(result.PRATE[:-1], 8, atol=1e-6, rtol=0)
+    np.testing.assert_allclose(result.PRATE[-1], 12, atol=1e-6, rtol=0)
+
+
+def test_daily_temperature_extrema_and_humidity_use_hourly_pairs(hourly_month: tuple):
     month, main, boundary = hourly_month
-    result = xr.concat(
-        [
-            era5.process_day(main, boundary, month + i * const.ONE_DAY)
-            for i in range((era5.next_month(month) - month).days)
-        ],
-        dim='time',
-    )
-    expected = np.arange(np.datetime64(month), np.datetime64(era5.next_month(month)))
-    np.testing.assert_array_equal(result.time, expected.astype('datetime64[ns]'))
+    # 18 cool hours (10 °C, dew point 0 °C) and 6 warm hours (20 °C, dew point 10 °C).
+    main.t2m[:18] = 283.15
+    main.d2m[:18] = 273.15
+    main.d2m[18:24] = 283.15
+    result = era5.process_day(main, boundary, month)
+    np.testing.assert_allclose(result.TMIN, 10, atol=1e-5, rtol=0)
+    np.testing.assert_allclose(result.TMP, 12.5, atol=1e-5, rtol=0)
+    np.testing.assert_allclose(result.TMAX, 20, atol=1e-5, rtol=0)
+    np.testing.assert_allclose(result.DPT, 2.5, atol=1e-5, rtol=0)
+    # Buck saturation pressures at 0, 10 and 20 °C are 611.21, 1227.86 and 2338.34 Pa.
+    rh = 75 * 611.21 / 1227.86 + 25 * 1227.86 / 2338.34
+    np.testing.assert_allclose(result.RH, rh, atol=0.001, rtol=0)
+    np.testing.assert_allclose(result.EA, 0.76537, atol=1e-5, rtol=0)
+    np.testing.assert_allclose(result.QMIN, 0.003811, atol=1e-6, rtol=0)
+    np.testing.assert_allclose(result.QMAX, 0.007673, atol=1e-6, rtol=0)
+    np.testing.assert_allclose(result.SPFH, 0.004776, atol=1e-6, rtol=0)
 
 
 def test_daily_wind_averages_speed_before_components(hourly_month: tuple):
@@ -269,16 +321,9 @@ def test_daily_wind_averages_speed_before_components(hourly_month: tuple):
     np.testing.assert_allclose(result.VGRD, 0)
 
 
-@pytest.mark.parametrize(
-    ('last_day', 'expected'), [(False, 8), (True, 12)], ids=['first-day', 'last-day']
-)
-def test_daily_precipitation_uses_next_midnight(
-    hourly_month: tuple, *, last_day: bool, expected: float
-):
+def test_daily_precipitation_metadata(hourly_month: tuple):
     month, main, boundary = hourly_month
-    day = era5.next_month(month) - const.ONE_DAY if last_day else month
-    result = era5.process_day(main, boundary, day)
-    np.testing.assert_allclose(result.PRATE, expected)
+    result = era5.process_day(main, boundary, month)
     assert result.PRATE.attrs['units'] == 'mm/day'
     assert result.PRATE.attrs['cell_methods'] == 'time: sum'
     assert result.PRATE.attrs['long_name_ru'] == 'Суточные осадки, мм/сутки'
@@ -309,7 +354,10 @@ def test_daily_temperature_preserves_missing_hour(hourly_month: tuple):
     month, main, boundary = hourly_month
     main['t2m'][0, 0, 0] = np.nan
     result = era5.process_day(main, boundary, month)
-    assert np.isnan(result.TMP[0, 1, 0])
+    for name in ('TMP', 'TMIN', 'TMAX'):
+        np.testing.assert_allclose(
+            result[name][0], [[20, 20, 20], [np.nan, 20, 20]], atol=1e-5, rtol=0
+        )
 
 
 def test_daily_reduction_uses_product_crs(hourly_month: tuple):
@@ -328,7 +376,7 @@ def test_daily_reduction_normalizes_latitude(hourly_month: tuple):
 def test_daily_reduction_does_not_mutate_inputs(hourly_month: tuple, *, last_day: bool):
     month, main, boundary = hourly_month
     original_main, original_boundary = main.copy(deep=True), boundary.copy(deep=True)
-    day = era5.next_month(month) - const.ONE_DAY if last_day else month
+    day = date(2000, 2, 29) if last_day else month
     era5.process_day(main, boundary, day)
     xr.testing.assert_identical(main, original_main)
     xr.testing.assert_identical(boundary, original_boundary)
@@ -512,80 +560,92 @@ def test_cache_includes_bbox(tmp_path: Path, cds_client: FakeCDSClient):
     assert len(list(tmp_path.glob('*.grib'))) == 6
 
 
-@pytest.mark.parametrize(
-    ('state', 'replacement'),
-    [
-        ('accepted', 0),
-        ('running', 0),
-        ('successful', 0),
-        (404, 1),
-        (410, 1),
-        (401, None),
-        (503, None),
-    ],
-    ids=[
-        'accepted-job-resumed',
-        'running-job-resumed',
-        'completed-job-reused',
-        'missing-job-resubmitted',
-        'expired-job-resubmitted',
-        'unauthorized-error-propagates',
-        'service-error-propagates',
-    ],
-)
-def test_restart_resumes_persisted_job(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    cds_client: FakeCDSClient,
-    state: str | int,
-    replacement: int | None,
-):
+def fail_job_lookup(monkeypatch: pytest.MonkeyPatch, status: int):
     from requests import HTTPError, Response
 
-    store_path = tmp_path / 'store'
-    bbox = (55.3, 37.1, 55.2, 37.3)
+    def lookup_error(_self, request_id):  # noqa: ANN001
+        assert request_id == 'job-1'
+        response = Response()
+        response.status_code = status
+        raise HTTPError(response=response)
 
-    def interrupt(_self, _request, _call, path):  # noqa: ANN001
-        # The journal must already be on disk before the SDK waits/downloads.
-        saved = era5.group_attrs(get_store(store_path), '')['era5_requests']
-        assert list(saved.values()) == ['job-1']
-        Path(path).write_bytes(b'partial download')
-        msg = 'download interrupted'
-        raise OSError(msg)
+    monkeypatch.setattr(FakeCDSClient, 'get_remote', lookup_error)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(FakeCDSClient, '_download', interrupt)
-        with pytest.raises(OSError, match='download interrupted'):
-            monthly_inputs(cds_client, tmp_path / 'cache', bbox, get_store(store_path)).retrieve(
-                date(2000, 1, 1), boundary=True
-            )
-        saved = era5.group_attrs(get_store(store_path), '')['era5_requests']
-    if isinstance(state, int):
 
-        def lookup_error(_self, request_id):  # noqa: ANN001
-            assert request_id == 'job-1'
-            response = Response()
-            response.status_code = state
-            raise HTTPError(response=response)
+@pytest.mark.parametrize('state', ['accepted', 'running'])
+def test_restart_waits_for_pending_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cds_client: FakeCDSClient, state: str
+):
+    from weatheasy import era5_download
 
-        monkeypatch.setattr(FakeCDSClient, 'get_remote', lookup_error)
-    else:
-        cds_client.jobs['job-1'].status = state
-    # A new downloader/store handle must reconstruct its state from Zarr.
-    restarted = monthly_inputs(cds_client, tmp_path / 'cache', bbox, get_store(store_path))
-    if replacement is None:
-        with pytest.raises(HTTPError):
-            restarted.retrieve(date(2000, 1, 1), boundary=True)
-        assert len(cds_client.calls) == 1
-        assert era5.group_attrs(get_store(store_path), '')['era5_requests'] == saved
-    else:
-        result = restarted.retrieve(date(2000, 1, 1), boundary=True)
-        assert len(cds_client.calls) == 1 + replacement
-        assert result.sizes['time'] == 1
-        current = era5.group_attrs(get_store(store_path), '')['era5_requests']
-        assert len(current) == 1
-        assert ('job-1' not in current.values()) == bool(replacement)
-        assert len(list((tmp_path / 'cache').glob('*.grib'))) == 1
+    store = get_storage(str(tmp_path / 'store')).store
+    part = era5.month_parts(date(2000, 1, 1), (55.3, 37.1, 55.2, 37.3), boundary=True)[0]
+    CdsRequests(cds_client, store).start_next([part])
+    job = cds_client.jobs['job-1']
+    job.status = job.last_status = state
+    job.results_ready = False
+
+    def finish_job(_seconds: float):
+        assert not job.results_ready
+        job.status = 'successful'
+        job.results_ready = True
+
+    monkeypatch.setattr(
+        era5_download,
+        'time',
+        SimpleNamespace(time=time.time, sleep=finish_job, monotonic=time.monotonic),
+    )
+    restarted = CdsRequests(cds_client, get_store(tmp_path / 'store'))
+    restarted.wait(part)
+    assert job.results_ready
+    assert len(cds_client.calls) == 1
+    assert cds_client.resumed == ['job-1']
+    output = tmp_path / 'midnight.grib'
+    restarted.download(part.key, output)
+    with xr.open_dataset(output) as dataset:
+        np.testing.assert_array_equal(dataset.time, [np.datetime64('2000-01-01')])
+
+
+def test_restart_reuses_completed_job(interrupted_job: tuple, cds_client: FakeCDSClient):
+    restarted, store, saved, cache = interrupted_job
+    with restarted.retrieve(date(2000, 1, 1), boundary=True) as result:
+        np.testing.assert_array_equal(result.time, [np.datetime64('2000-01-01')])
+    assert len(cds_client.calls) == 1
+    assert 'job-1' in cds_client.resumed
+    assert era5.group_attrs(store, '')['era5_requests'] == saved
+    assert len(list(cache.glob('*.grib'))) == 1
+    assert not list(cache.glob('*.part'))
+
+
+@pytest.mark.parametrize('status', [404, 410])
+def test_restart_resubmits_missing_job(
+    interrupted_job: tuple, monkeypatch: pytest.MonkeyPatch, cds_client: FakeCDSClient, status: int
+):
+    restarted, store, saved, cache = interrupted_job
+    fail_job_lookup(monkeypatch, status)
+    with restarted.retrieve(date(2000, 1, 1), boundary=True) as result:
+        np.testing.assert_array_equal(result.time, [np.datetime64('2000-01-01')])
+    assert len(cds_client.calls) == 2
+    assert cds_client.calls[0] == cds_client.calls[1]
+    assert era5.group_attrs(store, '')['era5_requests'] == dict.fromkeys(saved, 'job-2')
+    assert len(list(cache.glob('*.grib'))) == 1
+
+
+@pytest.mark.parametrize('status', [401, 503])
+def test_restart_preserves_job_when_lookup_fails(
+    interrupted_job: tuple, monkeypatch: pytest.MonkeyPatch, cds_client: FakeCDSClient, status: int
+):
+    from requests import HTTPError
+
+    restarted, store, saved, cache = interrupted_job
+    fail_job_lookup(monkeypatch, status)
+    with pytest.raises(HTTPError) as exc:
+        restarted.retrieve(date(2000, 1, 1), boundary=True)
+    assert exc.value.response is not None
+    assert exc.value.response.status_code == status
+    assert len(cds_client.calls) == 1
+    assert era5.group_attrs(store, '')['era5_requests'] == saved
+    assert not list(cache.glob('*.grib'))
 
 
 def test_grib_single_midnight():
@@ -702,7 +762,7 @@ def test_grib_missing_hour_preserves_other_fields(tmp_path: Path, monkeypatch: p
 @pytest.mark.parametrize(
     'whole_hour', [False, True], ids=['missing-field-hour', 'missing-whole-hour']
 )
-def test_monthly_download_keeps_missing_hour_as_nan(
+def test_download_keeps_missing_hour_as_nan(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cds_client: FakeCDSClient,
@@ -710,10 +770,10 @@ def test_monthly_download_keeps_missing_hour_as_nan(
     whole_hour: bool,
 ):
     monkeypatch.setattr(const, 'ERA5_FIRST_YEAR', 2000)
-    monkeypatch.setattr(era5, 'utc_now', lambda: datetime(2000, 2, 6, tzinfo=UTC))
+    monkeypatch.setattr(era5, 'utc_now', lambda: datetime(2000, 1, 8, tzinfo=UTC))
 
     def missing_hour(ds: xr.Dataset, request: Mapping, call: int) -> xr.Dataset:
-        if request['month'] == '01' and (whole_hour or call == 1):
+        if len(request['time']) == 24 and (whole_hour or call == 1):
             return ds.isel(time=slice(1, None))
         return ds
 
@@ -721,7 +781,9 @@ def test_monthly_download_keeps_missing_hour_as_nan(
     store = get_store(tmp_path / 'store')
     era5.download_era5_data(store, tmp_path / 'cache', bbox=(55.3, 37.1, 55.2, 37.3))
     with open_dataset(store, 'daily') as daily:
-        assert daily.sizes['time'] == 31
+        np.testing.assert_array_equal(
+            daily.time, np.arange('2000-01-01', '2000-01-03', dtype='M8[D]')
+        )
         assert np.isnan(daily.TMP.isel(time=0)).all()
         np.testing.assert_allclose(daily.TMP.isel(time=slice(1, None)), 20)
         np.testing.assert_allclose(daily.PEVPR, 4)
@@ -823,6 +885,7 @@ def test_partial_request_missing_variable_preserves_raw_but_never_publishes_dail
     np.testing.assert_allclose(result, [[5]])
 
 
+@pytest.mark.usefixtures('daily_fields')
 def test_cache_publish_failure_retains_jobs_until_month_commits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -853,25 +916,24 @@ def test_cache_publish_failure_retains_jobs_until_month_commits(
     assert era5.available_period(store) == (date(2000, 1, 1), date(2000, 1, 31))
 
 
+@pytest.mark.usefixtures('daily_fields')
 def test_s3_monthly_cache_reused_by_fresh_preparation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cds_client: FakeCDSClient
+    remote_cache: FileStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cds_client: FakeCDSClient,
 ):
-    from fsspec.implementations.memory import MemoryFileSystem
-
-    from weatheasy.file_storage import FileStore
-
     monkeypatch.setattr(const, 'ERA5_FIRST_YEAR', 2000)
     monkeypatch.setattr(era5, 'utc_now', lambda: datetime(2000, 2, 6, tzinfo=UTC))
-    fs = MemoryFileSystem()
-    cache = FileStore(fs, f'{tmp_path.name}/raw')
     bbox = (55.3, 37.1, 55.2, 37.3)
-    era5.download_era5_data(get_store(tmp_path / 'first'), cache, bbox=bbox)
+    era5.download_era5_data(get_store(tmp_path / 'first'), remote_cache, bbox=bbox)
     assert len(cds_client.calls) == 4
-    assert len(cache.child('era5').glob('*.grib')) == 4
-    era5.download_era5_data(get_store(tmp_path / 'second'), cache, bbox=bbox)
+    assert len(remote_cache.child('era5').glob('*.grib')) == 4
+    era5.download_era5_data(get_store(tmp_path / 'second'), remote_cache, bbox=bbox)
     assert len(cds_client.calls) == 4
     with era5.open_dataset(get_store(tmp_path / 'second'), 'daily') as ds:
-        assert ds.sizes['time'] == 31
+        np.testing.assert_array_equal(ds.time, np.arange('2000-01-01', '2000-02-01', dtype='M8[D]'))
+        np.testing.assert_array_equal(ds.TMP[:, 0, 0], np.arange(31))
 
 
 def test_grib_daily_reduction_is_lazy_and_uses_next_midnight(
@@ -931,32 +993,33 @@ def test_grib_daily_reduction_is_lazy_and_uses_next_midnight(
 
 
 @pytest.mark.parametrize('remote', [False, True], ids=['local-cache', 'remote-cache'])
+@pytest.mark.usefixtures('daily_fields')
 def test_processing_failure_preserves_download_before_grib_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cds_client: FakeCDSClient, *, remote: bool
+    remote_cache: FileStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cds_client: FakeCDSClient,
+    *,
+    remote: bool,
 ):
-    from fsspec.implementations.memory import MemoryFileSystem
-
-    from weatheasy.file_storage import FileStore
-
     monkeypatch.setattr(const, 'ERA5_FIRST_YEAR', 2000)
     monkeypatch.setattr(era5, 'utc_now', lambda: datetime(2000, 2, 6, tzinfo=UTC))
-    backing = FileStore(MemoryFileSystem(), f'{tmp_path.name}/raw')
-    location = backing if remote else tmp_path / 'cache'
+    location = remote_cache if remote else tmp_path / 'cache'
     reads = []
     remote_reads = []
-    original_open = backing.fs.open
+    original_open = remote_cache.fs.open
 
     def track_open(path, mode='rb', **kwargs):  # noqa: ANN001
         if mode == 'rb':
             remote_reads.append(path)
         return original_open(path, mode, **kwargs)
 
-    monkeypatch.setattr(backing.fs, 'open', track_open)
+    monkeypatch.setattr(remote_cache.fs, 'open', track_open)
 
     def fail_read(path, _required):  # noqa: ANN001
         reads.append(path)
         if remote:
-            assert backing.child('era5').exists(path.name)
+            assert remote_cache.child('era5').exists(path.name)
             old = time.time() - 30 * 86400
             os.utime(path, (old, old))
             obsolete = path.parent / 'obsolete.grib'
@@ -1107,15 +1170,10 @@ def test_rolling_months_reuse_midnights_with_correct_daily_values(
 
 
 def test_available_next_month_midnights_survive_waiting_for_its_boundary(
-    tmp_path: Path, cds_client: FakeCDSClient
+    remote_cache: FileStore, tmp_path: Path, cds_client: FakeCDSClient
 ):
-    from fsspec.implementations.memory import MemoryFileSystem
-
-    from weatheasy.file_storage import FileStore
-
     store = get_store(tmp_path / 'store')
-    backing = FileStore(MemoryFileSystem(), f'{tmp_path.name}/raw')
-    cache = era5.DownloadCache(tmp_path / 'cache', backing)
+    cache = era5.DownloadCache(tmp_path / 'cache', remote_cache)
     bbox = (55.3, 37.1, 55.2, 37.3)
     loader = monthly_inputs(cds_client, cache, bbox, store)
     # All February midnights are available, but March 1 is still unavailable.
@@ -1407,7 +1465,6 @@ def test_daily_tail_resumes_original_requests_and_catches_up_in_same_run(
 ):
     root, bbox, client = january_store
     monkeypatch.setattr(era5, 'utc_now', lambda: datetime(2000, 2, 7, tzinfo=UTC))
-    original = FakeCDSClient._download
 
     def stop_after_submit(_self, _request, _call, _path):  # noqa: ANN001
         msg = 'interrupted'
@@ -1419,7 +1476,6 @@ def test_daily_tail_resumes_original_requests_and_catches_up_in_same_run(
             era5.download_era5_data(root.store, bbox=bbox)
     assert len(client.calls) == 6
     monkeypatch.setattr(era5, 'utc_now', lambda: datetime(2000, 2, 8, tzinfo=UTC))
-    assert FakeCDSClient._download is original
     era5.download_era5_data(root.store, bbox=bbox)
     assert [(r['day'], len(r['time'])) for r in client.calls[4:]] == [
         (['01'], 24),

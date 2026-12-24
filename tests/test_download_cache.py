@@ -37,12 +37,12 @@ from weatheasy.storage import (
 )
 
 
-@pytest.fixture(name='isolated_work_dir', autouse=True)
-def init_isolated_work_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
-    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'local-app-data'))
-    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
-    monkeypatch.setenv('USERPROFILE', str(tmp_path / 'home'))
+pytestmark = pytest.mark.usefixtures('isolated_work_dir')
+
+
+@pytest.fixture(name='tracked_fs')
+def create_tracked_fs():
+    return TrackingFileSystem(global_store=False, skip_instance_cache=True)
 
 
 @pytest.fixture(name='grib_content')
@@ -50,10 +50,33 @@ def get_grib_content() -> bytes:
     return Path(__file__).with_name('fixtures').joinpath('era5', 'day.grib').read_bytes()
 
 
+@pytest.fixture(name='cmip6_file', params=[False, True], ids=['partial-year', 'full-year'])
+def create_cmip6_file(tmp_path: Path, request: pytest.FixtureRequest):
+    days = (
+        np.arange('2000-01-01', '2001-01-01', dtype='datetime64[D]')
+        if request.param
+        else np.array(['2000-02-28', '2000-02-29', '2000-03-02'], dtype='datetime64[D]')
+    )
+    times = days.astype('datetime64[h]') + np.timedelta64(12, 'h')
+    source = tmp_path / 'fixture.nc'
+    temperatures = 270 + np.arange(len(times)) % 30
+    xr.Dataset(
+        {
+            'tas': (
+                ('time', 'lat', 'lon'),
+                np.broadcast_to(temperatures[:, None, None], (len(times), 2, 2)).astype('float32'),
+                {'units': 'K'},
+            )
+        },
+        coords={'time': times, 'lat': [0.125, 0.375], 'lon': [0.125, 0.375]},
+    ).to_netcdf(source)
+    content = source.read_bytes()
+    return days, temperatures, content
+
+
 @pytest.fixture(name='working_cache_files')
-def create_working_cache_files(tmp_path: Path):
-    remote = FileStore(MemoryFileSystem(), f'{tmp_path.name}/raw')
-    with download_cache(remote, 'era5', work_dir=tmp_path / 'work') as cache:
+def create_working_cache_files(remote_cache: FileStore, tmp_path: Path):
+    with download_cache(remote_cache, 'era5', work_dir=tmp_path / 'work') as cache:
         paths = {name: cache.file(f'{name}.grib') for name in ('needed', 'obsolete', 'recent')}
         paths['partial'] = cache.root / 'needed.grib.part'
         paths['metadata'] = cache.root / '.weatheasy-cache.json'
@@ -63,6 +86,58 @@ def create_working_cache_files(tmp_path: Path):
         for name in ('needed', 'obsolete', 'metadata'):
             os.utime(paths[name], (old, old))
         yield cache, paths
+
+
+@pytest.fixture(name='reanalysis_cache')
+def create_reanalysis_cache(remote_cache: FileStore, tmp_path: Path):
+    with download_cache(remote_cache, work_dir=tmp_path / 'work') as cache:
+        yield cache
+
+
+@pytest.fixture(name='retry_delays')
+def record_retry_delays(monkeypatch: pytest.MonkeyPatch):
+    delays = []
+    monkeypatch.setattr(download.time, 'sleep', delays.append)
+    return delays
+
+
+@pytest.fixture(
+    name='empty_cache', params=[None, 'local', 'remote'], ids=['absent', 'local', 'remote']
+)
+def create_empty_cache(
+    reanalysis_cache: raw_cache.DownloadCache,
+    remote_cache: FileStore,
+    request: pytest.FixtureRequest,
+):
+    name = '201810/20181015.cdas1.t06z.pgrbh00.grib2'
+    if request.param == 'local':
+        reanalysis_cache.file(name).write_bytes(b'')
+    elif request.param == 'remote':
+        with remote_cache.write_atomic(name) as stream:
+            stream.write(b'')
+    return reanalysis_cache, name, request.param
+
+
+@contextmanager
+def interrupted_downloads(
+    cache: raw_cache.DownloadCache, error_type: type[Exception], content: bytes, *, failures: int
+):
+    calls = []
+
+    class InterruptedBody(SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield b'GRIB-partial'
+            msg = 'incomplete response body'
+            raise error_type(msg)
+
+    def respond(request: Request) -> Response:
+        calls.append(request.url.path)
+        if len(calls) <= failures:
+            return Response(200, stream=InterruptedBody())
+        return Response(200, content=content)
+
+    with Client(transport=MockTransport(respond)) as session:
+        yield download._Cfs2ReanalysisDownloader(session, cache), calls
 
 
 class TrackingFileSystem(MemoryFileSystem):
@@ -84,9 +159,10 @@ class TrackingFileSystem(MemoryFileSystem):
         return super().open(path, mode, block_size, cache_options, compression, **kwargs)
 
 
-def test_remote_cache_publishes_download_and_fetches_once(tmp_path: Path):
-    fs = TrackingFileSystem(skip_instance_cache=True)
-    remote = FileStore(fs, f'{tmp_path.name}/raw')
+def test_remote_cache_publishes_download_and_fetches_once(
+    tracked_fs: TrackingFileSystem,
+):
+    remote = FileStore(tracked_fs, 'weather/raw')
     with download_cache(remote, 'era5') as cache:
         path = cache.file('month.nc')
         path.write_bytes(b'complete monthly data')
@@ -94,7 +170,7 @@ def test_remote_cache_publishes_download_and_fetches_once(tmp_path: Path):
         cache.publish([path])
         assert cache.file('month.nc') == path
         assert path.read_bytes() == b'complete monthly data'
-        assert fs.reads == []
+        assert tracked_fs.reads == []
         cache.release([path])
     assert not path.exists()
     with download_cache(remote, 'era5') as cache:
@@ -102,7 +178,7 @@ def test_remote_cache_publishes_download_and_fetches_once(tmp_path: Path):
         assert path.read_bytes() == b'complete monthly data'
         assert cache.file('month.nc') == path
         cache.publish([path])
-    assert fs.reads == [f'{remote.root}/era5/month.nc']
+    assert tracked_fs.reads == [f'{remote.root}/era5/month.nc']
 
 
 def test_local_cache_uses_original_path_without_copy(
@@ -121,39 +197,31 @@ def test_local_cache_uses_original_path_without_copy(
     assert original.read_bytes() == b'original'
 
 
-def test_incomplete_download_does_not_publish(tmp_path: Path):
-    remote = FileStore(MemoryFileSystem(), f'{tmp_path.name}/raw')
-
+def test_incomplete_download_does_not_publish(
+    remote_cache: FileStore,
+):
     def interrupted_download():
-        with download_cache(remote) as cache:
+        with download_cache(remote_cache) as cache:
             cache.file('bad.nc').write_bytes(b'incomplete')
             msg = 'download interrupted'
             raise ValueError(msg)
 
     with pytest.raises(ValueError, match='download interrupted'):
         interrupted_download()
-    assert not remote.exists('bad.nc')
+    assert not remote_cache.exists('bad.nc')
 
 
 @pytest.mark.parametrize('remote', [False, True], ids=['local-cache', 'remote-cache'])
-@pytest.mark.parametrize('full_year', [False, True], ids=['partial-year', 'full-year'])
 def test_cmip6_public_download_processes_working_file_and_reuses_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, remote: bool, full_year: bool
+    tracked_fs: TrackingFileSystem,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cmip6_file: tuple,
+    *,
+    remote: bool,
 ):
-    days = (
-        np.arange('2000-01-01', '2001-01-01', dtype='datetime64[D]')
-        if full_year
-        else np.array(['2000-02-28', '2000-02-29', '2000-03-02'], dtype='datetime64[D]')
-    )
-    times = days.astype('datetime64[h]') + np.timedelta64(12, 'h')
-    source = tmp_path / 'fixture.nc'
-    xr.Dataset(
-        {'tas': (('time', 'lat', 'lon'), np.full((len(times), 2, 2), 280.0), {'units': 'K'})},
-        coords={'time': times, 'lat': [0.125, 0.375], 'lon': [0.125, 0.375]},
-    ).to_netcdf(source)
-    content = source.read_bytes()
-    fs = TrackingFileSystem(skip_instance_cache=True)
-    backing = FileStore(fs, f'{tmp_path.name}/downloads')
+    days, temperatures, content = cmip6_file
+    backing = FileStore(tracked_fs, 'weather/downloads')
     location = backing if remote else tmp_path / 'downloads'
     monkeypatch.setattr(const, 'CMIP6_VARS', ['tas'])
     monkeypatch.setattr(const, 'CMIP6_FIRST_YEAR', 2000)
@@ -166,136 +234,148 @@ def test_cmip6_public_download_processes_working_file_and_reuses_cache(
 
     # A real context manager with only the external HTTP boundary replaced.
     monkeypatch.setattr(download, '_session', lambda _proxy: nullcontext(SimpleNamespace(get=get)))
-    original_read = download.read_netcdf
     processed = []
 
-    def read(path: Path, **kwargs):
+    def interrupt_read(path: Path, **_kwargs):
         processed.append(path)
-        if remote and len(processed) == 1:
+        if remote:
             assert backing.child('cmip6').exists('tas_2000.nc')
-            assert fs.reads == []
+            assert tracked_fs.reads == []
             old = time.time() - 30 * 86400
             os.utime(path, (old, old))
             obsolete = path.parent / 'tas_1999.nc'
             obsolete.write_bytes(b'obsolete')
             os.utime(obsolete, (old, old))
-        if not remote:
+        else:
             assert path == tmp_path / 'downloads' / 'cmip6' / 'tas_2000.nc'
-        if len(processed) == 1:
-            msg = 'processing interrupted'
-            raise ValueError(msg)
-        return original_read(path, **kwargs)
+        msg = 'processing interrupted'
+        raise ValueError(msg)
 
-    monkeypatch.setattr(download, 'read_netcdf', read)
-    with pytest.raises(ValueError, match='processing interrupted'):
-        download.download_cmip6_data(get_store(tmp_path / 'prepared1'), location)
-    download.download_cmip6_data(get_store(tmp_path / 'prepared1'), location)
+    prepared = get_store(tmp_path / 'prepared1')
+    with monkeypatch.context() as patch:
+        patch.setattr(download, 'read_netcdf', interrupt_read)
+        with pytest.raises(ValueError, match='processing interrupted'):
+            download.download_cmip6_data(prepared, location)
+    assert len(processed) == 1
+    download.download_cmip6_data(prepared, location)
+    with open_dataset(prepared, 'tas') as recovered:
+        np.testing.assert_array_equal(recovered.time, days.astype('datetime64[ns]'))
+        np.testing.assert_array_equal(
+            recovered.tas, np.broadcast_to(temperatures[:, None, None], (len(days), 2, 2))
+        )
     if remote:
         assert backing.child('cmip6').exists('tas_2000.nc')
-        assert fs.reads == []
+        assert tracked_fs.reads == []
         assert not processed[0].exists()
         assert not (processed[0].parent / 'tas_1999.nc').exists()
     download.download_cmip6_data(get_store(tmp_path / 'prepared2'), location)
     with open_dataset(get_store(tmp_path / 'prepared2'), 'tas') as result:
         np.testing.assert_array_equal(result.time, days.astype('datetime64[ns]'))
-        np.testing.assert_allclose(result.tas, 280)
+        np.testing.assert_array_equal(
+            result.tas, np.broadcast_to(temperatures[:, None, None], (len(days), 2, 2))
+        )
     assert len(requests) == 1
-    assert len(processed) == 3
     if remote:
-        assert fs.reads == [f'{backing.root}/cmip6/tas_2000.nc']
+        assert tracked_fs.reads == [f'{backing.root}/cmip6/tas_2000.nc']
 
 
 @pytest.mark.parametrize('error_type', [RemoteProtocolError, ReadError, ReadTimeout])
-@pytest.mark.parametrize('failures', [2, 4], ids=['recovers', 'exhausted'])
-def test_cfs2_reanalysis_retries_interrupted_body_without_caching_partial_data(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_reanalysis_recovers_during_retry(
+    reanalysis_cache: raw_cache.DownloadCache,
+    remote_cache: FileStore,
+    retry_delays: list,
     error_type: type[Exception],
-    failures: int,
     grib_content: bytes,
 ):
-    remote = FileStore(MemoryFileSystem(), f'{tmp_path.name}/raw')
-    calls = []
-    delays = []
-    monkeypatch.setattr(download.time, 'sleep', delays.append)
+    with interrupted_downloads(reanalysis_cache, error_type, grib_content, failures=2) as (
+        fetch,
+        calls,
+    ):
+        paths = fetch(date(2018, 10, 15))
+    assert len(calls) == 6
+    assert calls[:3] == [calls[0]] * 3
+    assert retry_delays == [1, 2]
+    assert len(paths) == 4
+    assert all(path.read_bytes() == grib_content for path in paths)
+    assert len(remote_cache.glob('**/*.grib2')) == 4
 
-    class InterruptedBody(SyncByteStream):
-        def __iter__(self) -> Iterator[bytes]:
-            yield b'GRIB-partial'
-            msg = 'incomplete response body'
-            raise error_type(msg)
+
+@pytest.mark.parametrize('error_type', [RemoteProtocolError, ReadError, ReadTimeout])
+def test_reanalysis_exhausted_retries_leave_no_partial_data(
+    reanalysis_cache: raw_cache.DownloadCache,
+    remote_cache: FileStore,
+    retry_delays: list,
+    error_type: type[Exception],
+    grib_content: bytes,
+):
+    with interrupted_downloads(reanalysis_cache, error_type, grib_content, failures=4) as (
+        fetch,
+        calls,
+    ):
+        with pytest.raises(error_type, match='incomplete response body'):
+            fetch(date(2018, 10, 15))
+        assert len(calls) == 4
+        assert retry_delays == [1, 2, 4]
+        assert remote_cache.glob('**/*.grib2') == []
+        assert not list(reanalysis_cache.root.rglob('*.grib2'))
+        assert not list(reanalysis_cache.root.rglob('*.part'))
+        paths = fetch(date(2018, 10, 15))
+    assert len(calls) == 8
+    assert retry_delays == [1, 2, 4]
+    assert len(paths) == 4
+    assert all(path.read_bytes() == grib_content for path in paths)
+    assert len(remote_cache.glob('**/*.grib2')) == 4
+
+
+def test_reanalysis_replaces_empty_file_and_reuses_result(
+    empty_cache: tuple, remote_cache: FileStore, grib_content: bytes
+):
+    cache, name, _ = empty_cache
+    calls = []
 
     def respond(request: Request) -> Response:
         calls.append(request.url.path)
-        if len(calls) <= failures:
-            return Response(200, stream=InterruptedBody())
         return Response(200, content=grib_content)
 
-    with (
-        download_cache(remote, work_dir=tmp_path / 'work') as cache,
-        Client(transport=MockTransport(respond)) as session,
-    ):
+    with Client(transport=MockTransport(respond)) as session:
         downloader = download._Cfs2ReanalysisDownloader(session, cache)
-        if failures == 4:
-            with pytest.raises(error_type, match='incomplete response body'):
-                downloader(date(2018, 10, 15))
-            assert len(calls) == 4
-            assert remote.glob('**/*.grib2') == []
-            assert list(cache.root.rglob('*.grib2')) == []
-            assert list(cache.root.rglob('*.part')) == []
         paths = downloader(date(2018, 10, 15))
         assert len(paths) == 4
         assert all(path.read_bytes() == grib_content for path in paths)
-        assert len(remote.glob('**/*.grib2')) == 4
-        assert len(calls) == failures + 4
-        assert delays == ([1, 2] if failures == 2 else [1, 2, 4])
+        with remote_cache.open(name) as stream:
+            assert stream.read() == grib_content
+        assert downloader(date(2018, 10, 15)) == paths
+        assert len(calls) == 4
 
 
-@pytest.mark.parametrize('cached', [None, 'local', 'remote'])
-@pytest.mark.parametrize('empty_response', [False, True])
-def test_cfs2_reanalysis_retries_empty_cache_and_skips_empty_responses(
-    tmp_path: Path, cached: str | None, grib_content: bytes, *, empty_response: bool
+def test_reanalysis_skips_empty_provider_response(
+    empty_cache: tuple, remote_cache: FileStore, grib_content: bytes
 ):
-    remote = FileStore(MemoryFileSystem(), f'{tmp_path.name}/raw')
-    name = '201810/20181015.cdas1.t06z.pgrbh00.grib2'
+    cache, name, cached = empty_cache
     calls = []
 
     def respond(request: Request) -> Response:
         calls.append(request.url.path)
-        if empty_response and '.t06z.' in request.url.path:
-            return Response(200, content=b'')
-        return Response(200, content=grib_content)
+        return Response(200, content=b'' if '.t06z.' in request.url.path else grib_content)
 
-    with (
-        download_cache(remote, work_dir=tmp_path / 'work') as cache,
-        Client(transport=MockTransport(respond)) as session,
-    ):
-        if cached == 'local':
-            cache.file(name).write_bytes(b'')
-        elif cached == 'remote':
-            with remote.write_atomic(name) as stream:
-                stream.write(b'')
+    with Client(transport=MockTransport(respond)) as session:
         downloader = download._Cfs2ReanalysisDownloader(session, cache)
         paths = downloader(date(2018, 10, 15))
-        assert len(calls) == 4
-        assert len(paths) == (3 if empty_response else 4)
-        assert all(path.read_bytes() == grib_content for path in paths)
-        if empty_response:
-            assert not (cache.root / name).exists()
-            if remote.exists(name):
-                with remote.open(name) as stream:
-                    assert stream.read() == b''
-            assert len(remote.glob('**/*.grib2')) == (4 if cached == 'remote' else 3)
-        else:
-            with remote.open(name) as stream:
-                assert stream.read() == grib_content
-            assert downloader(date(2018, 10, 15)) == paths
-            assert len(calls) == 4
+    assert len(calls) == 4
+    assert len(paths) == 3
+    assert all(path.read_bytes() == grib_content for path in paths)
+    assert not (cache.root / name).exists()
+    assert remote_cache.exists(name) == (cached == 'remote')
+    if cached == 'remote':
+        with remote_cache.open(name) as stream:
+            assert stream.read() == b''
+    assert len(remote_cache.glob('**/*.grib2')) == (4 if cached == 'remote' else 3)
 
 
 @pytest.mark.parametrize('cached', ['local', 'remote'])
-def test_cfs2_reanalysis_replaces_truncated_cache(tmp_path: Path, cached: str, grib_content: bytes):
-    remote = FileStore(MemoryFileSystem(), f'{tmp_path.name}/raw')
+def test_cfs2_reanalysis_replaces_truncated_cache(
+    remote_cache: FileStore, tmp_path: Path, cached: str, grib_content: bytes
+):
     name = '201810/20181015.cdas1.t06z.pgrbh00.grib2'
     calls = []
 
@@ -304,7 +384,7 @@ def test_cfs2_reanalysis_replaces_truncated_cache(tmp_path: Path, cached: str, g
         return Response(200, content=grib_content)
 
     with (
-        download_cache(remote, work_dir=tmp_path / 'work') as cache,
+        download_cache(remote_cache, work_dir=tmp_path / 'work') as cache,
         Client(transport=MockTransport(respond)) as session,
     ):
         # Keep a complete first message and the final terminator: checking only
@@ -312,13 +392,13 @@ def test_cfs2_reanalysis_replaces_truncated_cache(tmp_path: Path, cached: str, g
         broken = grib_content[:-5] + grib_content[-4:]
         if cached == 'local':
             cache.file(name).write_bytes(broken)
-        with remote.write_atomic(name) as stream:
+        with remote_cache.write_atomic(name) as stream:
             stream.write(broken)
         downloader = download._Cfs2ReanalysisDownloader(session, cache)
         paths = downloader(date(2018, 10, 15))
         assert len(paths) == 4
         assert all(path.read_bytes() == grib_content for path in paths)
-        with remote.open(name) as stream:
+        with remote_cache.open(name) as stream:
             assert stream.read() == grib_content
         cache.release(paths)
         assert len(downloader(date(2018, 10, 15))) == 4
@@ -327,7 +407,7 @@ def test_cfs2_reanalysis_replaces_truncated_cache(tmp_path: Path, cached: str, g
 
 @pytest.mark.parametrize('corruption', ['truncated', 'header', 'length', 'footer', 'html'])
 def test_cfs2_reanalysis_rejects_invalid_response_and_recovers(
-    tmp_path: Path, grib_content: bytes, corruption: str
+    remote_cache: FileStore, tmp_path: Path, grib_content: bytes, corruption: str
 ):
     broken = {
         'truncated': grib_content[:-5] + grib_content[-4:],
@@ -336,7 +416,6 @@ def test_cfs2_reanalysis_rejects_invalid_response_and_recovers(
         'footer': grib_content[:-4] + b'0000',
         'html': b'<html>upstream error</html>',
     }[corruption]
-    remote = FileStore(MemoryFileSystem(), f'{tmp_path.name}/raw')
     calls = []
 
     def respond(request: Request) -> Response:
@@ -344,26 +423,25 @@ def test_cfs2_reanalysis_rejects_invalid_response_and_recovers(
         return Response(200, content=broken if len(calls) == 1 else grib_content)
 
     with (
-        download_cache(remote, work_dir=tmp_path / 'work') as cache,
+        download_cache(remote_cache, work_dir=tmp_path / 'work') as cache,
         Client(transport=MockTransport(respond)) as session,
     ):
         downloader = download._Cfs2ReanalysisDownloader(session, cache)
         with pytest.raises(RuntimeError, match='Incomplete or invalid CFS2 GRIB download: https:'):
             downloader(date(2018, 10, 15))
-        assert remote.glob('**/*.grib2') == []
+        assert remote_cache.glob('**/*.grib2') == []
         assert list(cache.root.rglob('*.grib2')) == []
         paths = downloader(date(2018, 10, 15))
         assert len(paths) == 4
         assert all(path.read_bytes() == grib_content for path in paths)
-        assert len(remote.glob('**/*.grib2')) == 4
+        assert len(remote_cache.glob('**/*.grib2')) == 4
         assert len(calls) == 5
 
 
 def test_cfs2_downloaders_reuse_remote_files_without_http(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grib_content: bytes
+    tracked_fs: TrackingFileSystem, monkeypatch: pytest.MonkeyPatch, grib_content: bytes
 ):
-    fs = TrackingFileSystem(skip_instance_cache=True)
-    remote = FileStore(fs, f'{tmp_path.name}/raw')
+    remote = FileStore(tracked_fs, 'weather/raw')
     calls = []
 
     def get(request: Request) -> Response:
@@ -387,7 +465,7 @@ def test_cfs2_downloaders_reuse_remote_files_without_http(
                 assert all(path.read_bytes() == grib_content for path in paths)
                 assert len(remote.child('forecast').glob('*.grb2')) == 8
             assert len(calls) == 12
-            assert fs.reads == []
+            assert tracked_fs.reads == []
 
 
 def test_upload_failure_leaves_cmip6_preparation_retryable(
@@ -473,11 +551,11 @@ def test_cleanup_and_release_preserve_local_cache(tmp_path: Path):
 
 
 def test_upload_retry_uses_retained_download_without_remote_fetch(
+    tracked_fs: TrackingFileSystem,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    fs = TrackingFileSystem(skip_instance_cache=True)
-    remote = FileStore(fs, f'{tmp_path.name}/raw')
+    remote = FileStore(tracked_fs, 'weather/raw')
 
     @contextmanager
     def fail_upload(_self, _name):  # noqa: ANN001
@@ -497,13 +575,14 @@ def test_upload_retry_uses_retained_download_without_remote_fetch(
     with download_cache(remote, 'cmip6', work_dir=tmp_path / 'work') as cache:
         assert cache.file('tas_2000.nc') == path
         cache.publish([path])
-    assert fs.reads == []
+    assert tracked_fs.reads == []
     with remote.child('cmip6').open('tas_2000.nc') as stream:
         assert stream.read() == b'complete provider response'
 
 
-def test_working_files_are_separated_by_remote_and_result_store(tmp_path: Path):
-    fs = MemoryFileSystem()
+def test_working_files_are_separated_by_remote_and_result_store(
+    memory_fs: MemoryFileSystem, tmp_path: Path
+):
     roots = []
     for remote, target in (
         ('one/raw', 'first.zarr'),
@@ -511,7 +590,7 @@ def test_working_files_are_separated_by_remote_and_result_store(tmp_path: Path):
         ('one/raw', 'second.zarr'),
     ):
         with download_cache(
-            FileStore(fs, remote), 'era5', target=target, work_dir=tmp_path
+            FileStore(memory_fs, remote), 'era5', target=target, work_dir=tmp_path
         ) as cache:
             roots.append(cache.root)
             settings = json.loads((cache.root / '.weatheasy-cache.json').read_text())
@@ -520,16 +599,16 @@ def test_working_files_are_separated_by_remote_and_result_store(tmp_path: Path):
             cache.file('same.grib').write_bytes(target.encode())
     assert len(set(roots)) == 3
     with download_cache(
-        FileStore(fs, 'one/raw'), 'era5', target='first.zarr', work_dir=tmp_path
+        FileStore(memory_fs, 'one/raw'), 'era5', target='first.zarr', work_dir=tmp_path
     ) as cache:
         assert cache.file('same.grib').read_bytes() == b'first.zarr'
 
 
 def test_provider_write_failure_never_exposes_partial_as_complete(
+    remote_cache: FileStore,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    remote = FileStore(MemoryFileSystem(), f'{tmp_path.name}/raw')
     original_write = Path.write_bytes
 
     def interrupt(path, content):  # noqa: ANN001
@@ -537,7 +616,7 @@ def test_provider_write_failure_never_exposes_partial_as_complete(
         msg = 'disk write interrupted'
         raise OSError(msg)
 
-    with download_cache(remote, 'cmip6', work_dir=tmp_path / 'work') as cache:
+    with download_cache(remote_cache, 'cmip6', work_dir=tmp_path / 'work') as cache:
         path = cache.file('tas.nc')
         with monkeypatch.context() as patch:
             patch.setattr(Path, 'write_bytes', interrupt)
@@ -545,7 +624,7 @@ def test_provider_write_failure_never_exposes_partial_as_complete(
                 cache.write(path, b'complete response')
         assert not cache.exists('tas.nc')
         assert not list(cache.root.glob('*.part'))
-    with download_cache(remote, 'cmip6', work_dir=tmp_path / 'work') as cache:
+    with download_cache(remote_cache, 'cmip6', work_dir=tmp_path / 'work') as cache:
         path = cache.file('tas.nc')
         cache.write(path, b'complete response')
         assert path.read_bytes() == b'complete response'
@@ -553,6 +632,7 @@ def test_provider_write_failure_never_exposes_partial_as_complete(
 
 @pytest.mark.parametrize('already_updated', [False, True])
 def test_cfs2_cleanup_respects_both_grids_and_current_forecast(
+    remote_cache: FileStore,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -578,15 +658,14 @@ def test_cfs2_cleanup_respects_both_grids_and_current_forecast(
         write_batch(store, f'reanalysis/{kind}', prepare_dataset(daily, crs='EPSG:4326'))
     if already_updated:
         set_group_attrs(store, '', updated='2000-01-10')
-    remote = FileStore(MemoryFileSystem(), f'{tmp_path.name}/raw')
     old = time.time() - 30 * 86400
     with download_cache(
-        remote, 'cfs2', 'reanalysis', work_dir=tmp_path / 'work', target=str(store)
+        remote_cache, 'cfs2', 'reanalysis', work_dir=tmp_path / 'work', target=str(store)
     ) as cache:
         done = cache.file('200001/20000101.cdas1.t00z.pgrbh00.grib2')
         needed = cache.file('200001/20000102.cdas1.t00z.pgrbh00.grib2')
     with download_cache(
-        remote, 'cfs2', 'forecast', work_dir=tmp_path / 'work', target=str(store)
+        remote_cache, 'cfs2', 'forecast', work_dir=tmp_path / 'work', target=str(store)
     ) as cache:
         forecast = cache.file('2000-01-10/flx2000010700.grb2')
         obsolete = cache.file('2000-01-09/flx2000010700.grb2')
@@ -600,10 +679,10 @@ def test_cfs2_cleanup_respects_both_grids_and_current_forecast(
 
     monkeypatch.setattr(download, '_session', stop_before_network)
     if already_updated:
-        download.download_cfs2_data(store, remote, work_dir=tmp_path / 'work')
+        download.download_cfs2_data(store, remote_cache, work_dir=tmp_path / 'work')
     else:
         with pytest.raises(OSError, match='downloads not started'):
-            download.download_cfs2_data(store, remote, work_dir=tmp_path / 'work')
+            download.download_cfs2_data(store, remote_cache, work_dir=tmp_path / 'work')
     assert not done.exists()
     assert needed.exists() is not already_updated
     assert forecast.exists() is not already_updated
@@ -850,21 +929,17 @@ def test_default_work_dir_uses_platform_conventions(
     assert raw_cache.default_work_dir() == tmp_path / relative / 'weatheasy' / 'downloads'
 
 
-@pytest.mark.parametrize('platform', ['linux', 'win32', 'darwin'])
 def test_explicit_work_dir_bypasses_platform_default(
+    remote_cache: FileStore,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    platform: str,
 ):
-    monkeypatch.setattr(raw_cache.sys, 'platform', platform)
-
     def unexpected_default():
         pytest.fail('explicit work directory must bypass platform defaults')
 
     monkeypatch.setattr(raw_cache, 'default_work_dir', unexpected_default)
-    remote = FileStore(MemoryFileSystem(), f'{tmp_path.name}/raw')
     explicit = tmp_path / 'explicit'
-    with download_cache(remote, 'era5', work_dir=explicit) as cache:
+    with download_cache(remote_cache, 'era5', work_dir=explicit) as cache:
         path = cache.file('month.grib')
         cache.write(path, b'GRIB')
         assert path.is_relative_to(explicit)

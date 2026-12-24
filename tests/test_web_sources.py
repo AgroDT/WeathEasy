@@ -140,8 +140,6 @@ def test_source_environment_configuration_is_optional_and_lazy(monkeypatch: pyte
 
     monkeypatch.setenv('WEATHEASY__SOURCES', '{}')
     monkeypatch.setenv('WEATHEASY__SOURCES__ERA5__STORE', 's3://weather/era5.zarr')
-    monkeypatch.delenv('WEATHEASY__SOURCES__CFS2__STORE', raising=False)
-    monkeypatch.delenv('WEATHEASY__SOURCES__CMIP6__STORE', raising=False)
 
     def reject_store(*_args, **_kwargs):
         pytest.fail('Parsing settings must not open stores or require S3 credentials')
