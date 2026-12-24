@@ -1,15 +1,25 @@
-"""Shared command registration helpers."""
+"""Public CLI helpers for packages in the weatheasy.commands entry point group."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 
 if TYPE_CHECKING:
     from argparse import ArgumentParser, Namespace
     from collections.abc import Callable
+
+
+class CommandGroup(Protocol):
+    """The argparse registration surface available to command extensions."""
+
+    def add_parser(self, name: str, **kwargs) -> ArgumentParser: ...
+
+
+type CommandGroups = Mapping[str, CommandGroup]
 
 
 def lazy_command(module: str) -> Callable[[Namespace], None]:

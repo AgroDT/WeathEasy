@@ -573,6 +573,31 @@ export AWS_ACCESS_KEY_ID=minioadmin
 export AWS_SECRET_ACCESS_KEY=minioadmin
 ```
 
+### CLI extensions
+
+Install the extension in the same Python environment as WeathEasy. Declare a
+registration function in the extension's `pyproject.toml`.
+
+```toml
+[project.entry-points."weatheasy.commands"]
+example = "example.cli:register"
+```
+
+The function receives the root command group under `""` and the agro group
+under `"agro"`. Register each command path once. Keep imports lightweight
+because registration runs for help and version requests too.
+
+```python
+from weatheasy.cli import CommandGroups, lazy_command
+
+def register(groups: CommandGroups) -> None:
+    parser = groups[""].add_parser("example", help="Run the example")
+    parser.set_defaults(handler=lazy_command("example.command"))
+```
+
+The selected module must expose `run(args)`. CLI registration has no effect
+on HTTP routes.
+
 ### Daily retrieval and precipitation units
 
 A date interval returns one row for **each day**, including both endpoints.

@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 from argparse import (
     ArgumentDefaultsHelpFormatter,
+    ArgumentError,
     ArgumentParser,
     _SubParsersAction,
 )
 from datetime import date
+from importlib.metadata import entry_points
 from pathlib import Path
 
 from weatheasy.cli import add_store_argument, lazy_command
@@ -39,7 +41,13 @@ def _build_parser() -> ArgumentParser:
     add_store_argument(listing, required=True)
     _add_query(groups)
     _add_download(groups)
-    _add_agro(groups)
+    agro = _add_agro(groups)
+    for plugin in entry_points(group='weatheasy.commands'):
+        register = plugin.load()
+        try:
+            register({'': groups, 'agro': agro})
+        except (ArgumentError, ValueError) as exc:
+            parser.error(f'Cannot register {plugin.name}: {exc}')
     return parser
 
 
